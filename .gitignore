@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.log
+.Python
+.venv/
+venv/
+env/
+.DS_Store
+
+# Local design-generation artifact, not required to run the project.
+DESIGN.md

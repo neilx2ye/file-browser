@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>File Browser</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark">FB</span>
+          <span>File Browser</span>
+        </div>
+        <form id="pathForm" class="path-form">
+          <label class="sr-only" for="pathInput">Path</label>
+          <input id="pathInput" autocomplete="off" spellcheck="false" />
+          <button class="button-primary" type="submit">Open</button>
+        </form>
+        <button id="refreshButton" class="button-secondary" type="button">Refresh</button>
+      </header>
+
+      <nav id="breadcrumbs" class="breadcrumbs" aria-label="Breadcrumb"></nav>
+
+      <section class="workspace">
+        <aside class="browser-pane">
+          <div class="pane-toolbar">
+            <button
+              id="upButton"
+              class="button-ghost icon-button"
+              type="button"
+              aria-label="Up"
+              title="Up"
+            >
+              <span class="up-icon" aria-hidden="true"></span>
+            </button>
+            <input id="filterInput" autocomplete="off" placeholder="Filter" />
+          </div>
+          <div class="table-wrap">
+            <table class="file-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Size</th>
+                  <th>Modified</th>
+                  <th>Mode</th>
+                </tr>
+              </thead>
+              <tbody id="fileRows"></tbody>
+            </table>
+          </div>
+          <div id="listStatus" class="status-line"></div>
+        </aside>
+
+        <section class="preview-pane">
+          <div class="preview-head">
+            <div class="selected-file">
+              <div id="selectedName" class="selected-name">/</div>
+              <div id="selectedMeta" class="selected-meta"></div>
+            </div>
+            <div class="preview-actions">
+              <button id="fullscreenButton" class="button-secondary" type="button">Fullscreen</button>
+              <button id="editButton" class="button-secondary" type="button" disabled>Edit</button>
+              <button id="saveButton" class="button-primary" type="button" hidden>Save</button>
+              <button id="cancelEditButton" class="button-secondary" type="button" hidden>Cancel</button>
+              <button id="deleteButton" class="button-danger" type="button" disabled>Delete</button>
+              <a id="rawLink" class="button-like button-secondary" target="_blank" rel="noreferrer">Raw</a>
+              <a id="downloadLink" class="button-like button-primary">Download</a>
+            </div>
+          </div>
+          <div id="previewBody" class="preview-body"></div>
+        </section>
+      </section>
+    </main>
+    <script src="/static/app.js" defer></script>
+  </body>
+</html>

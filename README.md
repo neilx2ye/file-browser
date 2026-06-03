@@ -1,1 +1,65 @@
-# file-browser
+# File Browser
+
+A small local web file browser written with Python's standard library.
+
+It serves a browser UI for navigating the local filesystem, previewing files,
+downloading files, editing small UTF-8 text files, and deleting regular files or
+symlinks after name confirmation.
+
+## Features
+
+- Browse directories from the web UI
+- Filter directory entries
+- Preview text, image, audio, video, and PDF files
+- Download or open raw files
+- Edit UTF-8 text files up to 1 MB
+- Delete regular files and symlinks with a confirmation prompt
+- No third-party Python dependencies
+
+## Security
+
+This tool has no authentication and can read, edit, and delete files that the
+server process can access. By default it binds to `127.0.0.1`.
+
+Do not expose it on a public network or bind it to `0.0.0.0` unless you put a
+trusted authentication and access-control layer in front of it.
+
+## Requirements
+
+- Python 3.10+
+
+## Run
+
+```bash
+python3 app.py
+```
+
+Then open:
+
+```text
+http://127.0.0.1:2222/
+```
+
+You can override the host and port:
+
+```bash
+python3 app.py --host 127.0.0.1 --port 2222
+```
+
+or:
+
+```bash
+HOST=127.0.0.1 PORT=2222 python3 app.py
+```
+
+## Development
+
+The project is intentionally dependency-free:
+
+```bash
+python3 -m py_compile app.py
+```
+
+## License
+
+MIT
