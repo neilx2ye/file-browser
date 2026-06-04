@@ -13,10 +13,22 @@ const pathInput = document.getElementById("pathInput");
 const pathForm = document.getElementById("pathForm");
 const refreshButton = document.getElementById("refreshButton");
 const upButton = document.getElementById("upButton");
+const uploadButton = document.getElementById("uploadButton");
+const uploadInput = document.getElementById("uploadInput");
+const uploadFolderButton = document.getElementById("uploadFolderButton");
+const uploadFolderInput = document.getElementById("uploadFolderInput");
+const newFolderButton = document.getElementById("newFolderButton");
+const newFileButton = document.getElementById("newFileButton");
 const filterInput = document.getElementById("filterInput");
 const breadcrumbs = document.getElementById("breadcrumbs");
 const fileRows = document.getElementById("fileRows");
 const listStatus = document.getElementById("listStatus");
+const diskStatus = document.getElementById("diskStatus");
+const uploadProgress = document.getElementById("uploadProgress");
+const uploadProgressText = document.getElementById("uploadProgressText");
+const uploadProgressPercent = document.getElementById("uploadProgressPercent");
+const uploadProgressTrack = document.getElementById("uploadProgressTrack");
+const uploadProgressBar = document.getElementById("uploadProgressBar");
 const selectedName = document.getElementById("selectedName");
 const selectedMeta = document.getElementById("selectedMeta");
 const previewBody = document.getElementById("previewBody");
@@ -25,9 +37,12 @@ const downloadLink = document.getElementById("downloadLink");
 const previewPane = document.querySelector(".preview-pane");
 const fullscreenButton = document.getElementById("fullscreenButton");
 const editButton = document.getElementById("editButton");
+const renameButton = document.getElementById("renameButton");
+const moveButton = document.getElementById("moveButton");
 const saveButton = document.getElementById("saveButton");
 const cancelEditButton = document.getElementById("cancelEditButton");
 const deleteButton = document.getElementById("deleteButton");
+const SESSION_PATH_KEY = "fileBrowser.currentPath";
 
 function apiUrl(route, path) {
   const params = new URLSearchParams({ path });
@@ -45,6 +60,128 @@ async function postJson(route, payload) {
   return data;
 }
 
+function postForm(route, formData, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", route);
+
+    xhr.upload.addEventListener("progress", (event) => {
+      onProgress?.({
+        loaded: event.loaded,
+        total: event.total,
+        lengthComputable: event.lengthComputable,
+      });
+    });
+
+    xhr.addEventListener("load", () => {
+      let data = {};
+      try {
+        data = xhr.responseText ? JSON.parse(xhr.responseText) : {};
+      } catch {
+        data = { error: xhr.statusText || "Invalid server response" };
+      }
+
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(data);
+        return;
+      }
+
+      const error = new Error(data.error || xhr.statusText || "Upload failed");
+      error.status = xhr.status;
+      error.data = data;
+      reject(error);
+    });
+
+    xhr.addEventListener("error", () => {
+      reject(new Error("Upload failed"));
+    });
+
+    xhr.addEventListener("abort", () => {
+      reject(new Error("Upload cancelled"));
+    });
+
+    xhr.send(formData);
+  });
+}
+
+function describeCount(count, singular, plural = `${singular}s`) {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+function savedPath() {
+  try {
+    const path = sessionStorage.getItem(SESSION_PATH_KEY);
+    return path || "/";
+  } catch {
+    return "/";
+  }
+}
+
+function saveCurrentPath(path) {
+  try {
+    sessionStorage.setItem(SESSION_PATH_KEY, path);
+  } catch {
+    // The app still works when browser storage is unavailable.
+  }
+}
+
+function showUploadProgress(message) {
+  uploadProgress.hidden = false;
+  uploadProgressText.textContent = message;
+  updateUploadProgress({ loaded: 0, total: 0, lengthComputable: false });
+}
+
+function updateUploadProgress(progress) {
+  if (progress.lengthComputable && progress.total > 0) {
+    const percent = Math.min(100, Math.max(0, Math.round((progress.loaded / progress.total) * 100)));
+    uploadProgress.classList.remove("upload-progress-indeterminate");
+    uploadProgressPercent.textContent = percent >= 100 ? "Processing" : `${percent}%`;
+    uploadProgressBar.style.width = `${percent}%`;
+    uploadProgressTrack.setAttribute("aria-valuenow", String(percent));
+    if (percent >= 100) {
+      uploadProgressText.textContent = "Upload sent. Waiting for server";
+      uploadProgressTrack.setAttribute("aria-busy", "true");
+    } else {
+      uploadProgressTrack.removeAttribute("aria-busy");
+    }
+  } else {
+    uploadProgress.classList.add("upload-progress-indeterminate");
+    uploadProgressPercent.textContent = "Uploading";
+    uploadProgressBar.style.width = "";
+    uploadProgressTrack.removeAttribute("aria-valuenow");
+    uploadProgressTrack.setAttribute("aria-busy", "true");
+  }
+}
+
+function setUploadProcessing(message, label = "Processing") {
+  uploadProgress.classList.remove("upload-progress-indeterminate");
+  uploadProgress.hidden = false;
+  uploadProgressText.textContent = message;
+  uploadProgressPercent.textContent = label;
+  uploadProgressBar.style.width = "100%";
+  uploadProgressTrack.setAttribute("aria-valuenow", "100");
+  uploadProgressTrack.setAttribute("aria-busy", "true");
+}
+
+function finishUploadProgress(message) {
+  uploadProgress.classList.remove("upload-progress-indeterminate");
+  uploadProgress.hidden = false;
+  uploadProgressText.textContent = message;
+  uploadProgressPercent.textContent = "100%";
+  uploadProgressBar.style.width = "100%";
+  uploadProgressTrack.setAttribute("aria-valuenow", "100");
+  uploadProgressTrack.removeAttribute("aria-busy");
+}
+
+function hideUploadProgress() {
+  uploadProgress.hidden = true;
+  uploadProgress.classList.remove("upload-progress-indeterminate");
+  uploadProgressBar.style.width = "0";
+  uploadProgressPercent.textContent = "0%";
+  uploadProgressTrack.setAttribute("aria-valuenow", "0");
+  uploadProgressTrack.removeAttribute("aria-busy");
+}
+
 function isPreviewFullscreen() {
   return document.fullscreenElement === previewPane || state.fullscreenFallback;
 }
@@ -57,17 +194,28 @@ function canEditSelected() {
   );
 }
 
-function canDeleteSelected() {
+function canManageSelected() {
   return (
     state.selectedEntry &&
-    !state.selectedEntry.navigable &&
-    (state.selectedEntry.kind === "file" || state.selectedEntry.kind === "symlink")
+    ["directory", "file", "symlink"].includes(state.selectedEntry.kind)
   );
+}
+
+function canDeleteSelected() {
+  return canManageSelected();
+}
+
+function deleteTargetLabel(entry) {
+  if (entry.kind === "directory") return "folder and all of its contents";
+  if (entry.kind === "symlink") return "symlink";
+  return "file";
 }
 
 function updateActionState() {
   const editing = state.editMode;
   editButton.disabled = !canEditSelected() || editing;
+  renameButton.disabled = !canManageSelected() || editing;
+  moveButton.disabled = !canManageSelected() || editing;
   deleteButton.disabled = !canDeleteSelected() || editing;
   saveButton.hidden = !editing;
   cancelEditButton.hidden = !editing;
@@ -102,6 +250,11 @@ function formatSize(size, kind) {
   }
   if (unit === 0) return `${value} ${units[unit]}`;
   return `${value.toFixed(value >= 10 ? 1 : 2)} ${units[unit]}`;
+}
+
+function formatDiskPercent(value) {
+  if (!Number.isFinite(value)) return "--";
+  return `${value.toFixed(value >= 10 ? 1 : 2)}%`;
 }
 
 function formatDate(value) {
@@ -489,7 +642,7 @@ async function previewFile(entry) {
     updateSelectedMeta(data);
     if (renderMediaPreview(entry, data)) {
       updateActionState();
-      return;
+      return data;
     }
 
     if (data.type === "text") {
@@ -502,10 +655,12 @@ async function previewFile(entry) {
       previewBody.appendChild(wrap);
     }
     updateActionState();
+    return data;
   } catch (error) {
     state.previewData = null;
     state.editMode = false;
     setPreviewMessage(error.message, "error-state");
+    return null;
   }
 }
 
@@ -541,8 +696,25 @@ function activateEntry(entry) {
   }
 }
 
+async function updateDiskUsage(path) {
+  diskStatus.textContent = "Disk usage loading";
+  try {
+    const response = await fetch(apiUrl("/api/disk-usage", path));
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || response.statusText);
+    if (state.cwd !== data.path) return;
+    diskStatus.textContent =
+      `Disk ${data.path}: ${formatSize(data.used, "file")} used / ` +
+      `${formatSize(data.total, "file")} total (${formatDiskPercent(data.percentUsed)}), ` +
+      `${formatSize(data.free, "file")} free`;
+  } catch (error) {
+    diskStatus.textContent = `Disk usage unavailable: ${error.message}`;
+  }
+}
+
 function renderDirectory(data) {
   state.cwd = data.path;
+  saveCurrentPath(state.cwd);
   state.parent = data.parent;
   state.entries = data.entries;
   state.selectedPath = null;
@@ -559,19 +731,250 @@ function renderDirectory(data) {
   if (data.errors?.length) {
     listStatus.textContent += ` | ${data.errors.length} unreadable`;
   }
+  updateDiskUsage(data.path);
 }
 
-async function loadDirectory(path) {
-  if (!confirmDiscardEdit()) return;
+async function loadDirectory(path, options = {}) {
+  if (!options.skipDiscard && !confirmDiscardEdit()) return null;
+  if (!options.keepUploadProgress) hideUploadProgress();
   listStatus.textContent = "Loading";
   try {
     const response = await fetch(apiUrl("/api/list", path));
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || response.statusText);
     renderDirectory(data);
+    return data;
   } catch (error) {
     listStatus.textContent = error.message;
     setPreviewMessage(error.message, "error-state");
+    if (options.fallbackToRoot && path !== "/") {
+      return loadDirectory("/", { ...options, fallbackToRoot: false });
+    }
+    return null;
+  }
+}
+
+function promptEntryName(message, emptyMessage) {
+  const value = window.prompt(message);
+  if (value === null) return null;
+  const name = value.trim();
+  if (!name) {
+    listStatus.textContent = emptyMessage;
+    return null;
+  }
+  return name;
+}
+
+function entryFromDirectoryData(data, path) {
+  return data?.entries?.find((entry) => entry.path === path) || null;
+}
+
+async function selectEntryPath(path, data, editAfterPreview = false) {
+  const entry = entryFromDirectoryData(data, path);
+  if (!entry) return;
+
+  if (entry.navigable) {
+    previewDirectory(entry);
+    return;
+  }
+
+  if (entry.kind === "file" || entry.kind === "symlink") {
+    const preview = await previewFile(entry);
+    if (editAfterPreview && preview?.type === "text" && canEditSelected()) {
+      renderTextEditor(preview);
+    }
+    return;
+  }
+
+  activateEntry(entry);
+}
+
+async function createFolder() {
+  if (!confirmDiscardEdit()) return;
+  const name = promptEntryName("New folder name", "Folder name is required");
+  if (!name) return;
+
+  newFolderButton.disabled = true;
+  try {
+    const result = await postJson("/api/create-folder", {
+      path: state.cwd,
+      name,
+    });
+    clearFilterIfItHidesEntries([result.entry || { name }]);
+    const data = await loadDirectory(state.cwd, { skipDiscard: true });
+    await selectEntryPath(result.path, data);
+    listStatus.textContent = `Created folder ${name}`;
+  } catch (error) {
+    listStatus.textContent = error.message;
+  } finally {
+    newFolderButton.disabled = false;
+  }
+}
+
+async function createFile() {
+  if (!confirmDiscardEdit()) return;
+  const name = promptEntryName("New file name, including any extension", "File name is required");
+  if (!name) return;
+
+  newFileButton.disabled = true;
+  try {
+    const result = await postJson("/api/create-file", {
+      path: state.cwd,
+      name,
+      text: "",
+    });
+    clearFilterIfItHidesEntries([result.entry || { name }]);
+    const data = await loadDirectory(state.cwd, { skipDiscard: true });
+    await selectEntryPath(result.path, data, true);
+    listStatus.textContent = `Created file ${name}`;
+  } catch (error) {
+    listStatus.textContent = error.message;
+  } finally {
+    newFileButton.disabled = false;
+  }
+}
+
+async function renameSelectedEntry() {
+  if (!canManageSelected() || !confirmDiscardEdit()) return;
+  const entry = state.selectedEntry;
+  const value = window.prompt(`Rename "${entry.name}" to`, entry.name);
+  if (value === null) return;
+  const name = value.trim();
+  if (!name) {
+    listStatus.textContent = "New name is required";
+    return;
+  }
+
+  renameButton.disabled = true;
+  try {
+    const result = await postJson("/api/rename", {
+      path: entry.path,
+      name,
+    });
+    clearFilterIfItHidesEntries([result.entry || { name }]);
+    const data = await loadDirectory(result.parent || state.cwd, { skipDiscard: true });
+    await selectEntryPath(result.path, data);
+    listStatus.textContent = `Renamed ${entry.name} to ${result.entry?.name || name}`;
+  } catch (error) {
+    listStatus.textContent = error.message;
+  } finally {
+    updateActionState();
+  }
+}
+
+async function moveSelectedEntry() {
+  if (!canManageSelected() || !confirmDiscardEdit()) return;
+  const entry = state.selectedEntry;
+  const value = window.prompt(`Move "${entry.name}" to directory`, state.cwd);
+  if (value === null) return;
+  const directory = value.trim();
+  if (!directory) {
+    listStatus.textContent = "Target directory is required";
+    return;
+  }
+
+  moveButton.disabled = true;
+  try {
+    const result = await postJson("/api/move", {
+      path: entry.path,
+      directory,
+    });
+    clearFilterIfItHidesEntries([result.entry || entry]);
+    const data = await loadDirectory(result.targetDirectory || result.parent || state.cwd, {
+      skipDiscard: true,
+    });
+    await selectEntryPath(result.path, data);
+    listStatus.textContent = `Moved ${entry.name}`;
+  } catch (error) {
+    listStatus.textContent = error.message;
+  } finally {
+    updateActionState();
+  }
+}
+
+function conflictMessage(conflicts) {
+  const shown = conflicts.slice(0, 4).join(", ");
+  const more = conflicts.length > 4 ? ` and ${conflicts.length - 4} more` : "";
+  return `Overwrite ${describeCount(conflicts.length, "existing file")}? ${shown}${more}`;
+}
+
+function clearFilterIfItHidesEntries(entries) {
+  const filter = filterInput.value.trim().toLowerCase();
+  if (!filter || !entries?.length) return;
+  const hidesEntry = entries.some((entry) => !entry.name.toLowerCase().includes(filter));
+  if (hidesEntry) {
+    filterInput.value = "";
+  }
+}
+
+function clearFilterIfItHidesUploads(uploaded) {
+  clearFilterIfItHidesEntries(uploaded);
+}
+
+function uploadPathForFile(file) {
+  return file.webkitRelativePath || file.name;
+}
+
+function setUploadControlsDisabled(disabled) {
+  uploadButton.disabled = disabled;
+  uploadFolderButton.disabled = disabled;
+  uploadInput.disabled = disabled;
+  uploadFolderInput.disabled = disabled;
+}
+
+async function uploadFiles(fileList, overwrite = false) {
+  const files = Array.from(fileList);
+  if (!files.length) return;
+
+  const formData = new FormData();
+  formData.append("path", state.cwd);
+  formData.append("overwrite", overwrite ? "true" : "false");
+  for (const file of files) {
+    formData.append("files", file, uploadPathForFile(file));
+  }
+
+  setUploadControlsDisabled(true);
+  const uploadMessage = `Uploading ${describeCount(files.length, "file")}`;
+  listStatus.textContent = uploadMessage;
+  showUploadProgress(uploadMessage);
+
+  try {
+    const result = await postForm("/api/upload", formData, updateUploadProgress);
+    setUploadProcessing("Saving complete. Refreshing file list", "Refreshing");
+    clearFilterIfItHidesUploads(result.uploaded);
+    const data = await loadDirectory(result.path || state.cwd, {
+      skipDiscard: true,
+      keepUploadProgress: true,
+    });
+    if (!data) {
+      setUploadProcessing("Upload saved. Directory refresh failed", "Refresh");
+      listStatus.textContent = "Upload saved, but the directory list did not refresh. Click Refresh.";
+      return;
+    }
+    if (result.uploaded?.length === 1) {
+      await selectEntryPath(result.uploaded[0].path, data);
+    }
+    finishUploadProgress("Upload complete");
+    listStatus.textContent = `Uploaded ${describeCount(result.uploaded?.length || 0, "file")}`;
+  } catch (error) {
+    const conflicts = error.data?.conflicts || [];
+    if (error.status === 409 && conflicts.length && !overwrite) {
+      finishUploadProgress("Upload conflict");
+      uploadProgressPercent.textContent = "Review";
+      if (window.confirm(conflictMessage(conflicts))) {
+        await uploadFiles(files, true);
+        return;
+      }
+      hideUploadProgress();
+      listStatus.textContent = "Upload cancelled";
+    } else {
+      uploadProgress.classList.remove("upload-progress-indeterminate");
+      uploadProgressText.textContent = "Upload failed";
+      uploadProgressPercent.textContent = "Error";
+      listStatus.textContent = error.message;
+    }
+  } finally {
+    setUploadControlsDisabled(false);
   }
 }
 
@@ -585,6 +988,30 @@ refreshButton.addEventListener("click", () => loadDirectory(state.cwd));
 upButton.addEventListener("click", () => {
   if (state.parent) loadDirectory(state.parent);
 });
+
+uploadButton.addEventListener("click", () => {
+  if (!confirmDiscardEdit()) return;
+  uploadInput.value = "";
+  uploadInput.click();
+});
+
+uploadFolderButton.addEventListener("click", () => {
+  if (!confirmDiscardEdit()) return;
+  uploadFolderInput.value = "";
+  uploadFolderInput.click();
+});
+
+uploadInput.addEventListener("change", () => {
+  uploadFiles(uploadInput.files);
+});
+
+uploadFolderInput.addEventListener("change", () => {
+  uploadFiles(uploadFolderInput.files);
+});
+
+newFolderButton.addEventListener("click", createFolder);
+
+newFileButton.addEventListener("click", createFile);
 
 filterInput.addEventListener("input", renderRows);
 
@@ -619,6 +1046,10 @@ editButton.addEventListener("click", () => {
   if (!canEditSelected()) return;
   renderTextEditor(state.previewData);
 });
+
+renameButton.addEventListener("click", renameSelectedEntry);
+
+moveButton.addEventListener("click", moveSelectedEntry);
 
 cancelEditButton.addEventListener("click", () => {
   if (!state.editMode || !state.previewData) return;
@@ -666,10 +1097,11 @@ saveButton.addEventListener("click", async () => {
 deleteButton.addEventListener("click", async () => {
   if (!canDeleteSelected()) return;
   const name = state.selectedEntry.name;
-  const confirmation = window.prompt(`Type "${name}" to delete this file.`);
+  const label = deleteTargetLabel(state.selectedEntry);
+  const confirmation = window.prompt(`Type "${name}" to delete this ${label}.`);
   if (confirmation === null) return;
   if (confirmation !== name) {
-    listStatus.textContent = "Delete cancelled: file name did not match";
+    listStatus.textContent = "Delete cancelled: name did not match";
     return;
   }
 
@@ -697,4 +1129,4 @@ document.addEventListener("keydown", (event) => {
 });
 
 updateActionState();
-loadDirectory("/");
+loadDirectory(savedPath(), { fallbackToRoot: true });

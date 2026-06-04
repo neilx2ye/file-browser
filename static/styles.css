@@ -236,7 +236,7 @@ input:focus {
   height: 100%;
   min-height: 100%;
   display: grid;
-  grid-template-rows: auto auto minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
   background:
     linear-gradient(180deg, var(--canvas) 0 64px, transparent 64px),
     var(--surface-soft);
@@ -340,6 +340,21 @@ input:focus {
   background: var(--surface-soft);
 }
 
+.disk-status {
+  min-height: 30px;
+  display: flex;
+  align-items: center;
+  padding: 5px 20px;
+  border-top: 1px solid var(--hairline);
+  background: var(--canvas);
+  color: var(--steel);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .browser-pane,
 .preview-pane {
   min-height: 0;
@@ -364,6 +379,18 @@ input:focus {
   padding: 10px 12px;
   border-bottom: 1px solid var(--hairline);
   background: var(--card-tint-cream);
+}
+
+.pane-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.toolbar-button {
+  min-height: 36px;
+  padding: 0 12px;
+  font-size: 13px;
 }
 
 .table-wrap {
@@ -669,14 +696,67 @@ input:focus {
   white-space: nowrap;
 }
 
+.status-footer {
+  border-top: 1px solid var(--hairline);
+  background: var(--surface-soft);
+}
+
 .status-line {
   min-height: 38px;
   padding: 9px 12px;
   color: var(--steel);
-  border-top: 1px solid var(--hairline);
-  background: var(--surface-soft);
   font-size: 13px;
   line-height: 1.4;
+}
+
+.upload-progress {
+  padding: 0 12px 10px;
+}
+
+.upload-progress[hidden] {
+  display: none;
+}
+
+.upload-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+  color: var(--slate);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.upload-progress-track {
+  height: 8px;
+  overflow: hidden;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 9999px;
+  background: var(--canvas);
+}
+
+.upload-progress-bar {
+  width: 0;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--primary);
+  transition: width 160ms ease;
+}
+
+.upload-progress-indeterminate .upload-progress-bar {
+  width: 35%;
+  animation: upload-progress-slide 1.1s ease-in-out infinite;
+}
+
+@keyframes upload-progress-slide {
+  0% {
+    transform: translateX(-110%);
+  }
+
+  100% {
+    transform: translateX(290%);
+  }
 }
 
 .preview-pane {
@@ -978,6 +1058,14 @@ body.has-preview-fullscreen {
     grid-template-columns: 1fr;
     grid-template-rows: minmax(320px, 48%) minmax(320px, 52%);
   }
+
+  .pane-toolbar {
+    grid-template-columns: 1fr;
+  }
+
+  .pane-actions {
+    flex-wrap: wrap;
+  }
 }
 
 @media (max-width: 640px) {
@@ -991,6 +1079,10 @@ body.has-preview-fullscreen {
 
   .breadcrumbs {
     padding: 6px 8px;
+  }
+
+  .disk-status {
+    padding: 5px 8px;
   }
 
   .workspace {

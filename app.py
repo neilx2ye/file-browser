@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import errno
 import json
 import mimetypes
 import os
@@ -8,7 +9,10 @@ import re
 import shutil
 import stat
 import sys
+import tempfile
 from datetime import datetime, timezone
+from email import policy
+from email.parser import BytesHeaderParser
 from http import HTTPStatus
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
@@ -22,12 +26,105 @@ DEFAULT_PORT = 2222
 TEXT_LIMIT = 1024 * 1024
 JSON_BODY_LIMIT = TEXT_LIMIT + 4096
 COPY_CHUNK = 1024 * 512
+FORM_FIELD_LIMIT = 64 * 1024
+MULTIPART_HEADER_LIMIT = 64 * 1024
+
+
+class UploadedFile:
+    def __init__(self, filename, file):
+        self.filename = filename
+        self.file = file
+
+
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
+def validate_entry_name(value, label="Name"):
+    if not isinstance(value, str):
+        raise ValueError(f"{label} is required")
+    name = value.replace("\x00", "").strip()
+    if not name:
+        raise ValueError(f"{label} is required")
+    if name in (".", ".."):
+        raise ValueError(f"{label} is invalid")
+    if "/" in name or "\\" in name:
+        raise ValueError(f"{label} cannot contain path separators")
+    return name
+
+
+def validate_upload_path(value):
+    if not isinstance(value, str):
+        raise ValueError("File path is required")
+    normalized = value.replace("\x00", "").replace("\\", "/")
+    if not normalized:
+        raise ValueError("File path is required")
+    if normalized.startswith("/"):
+        raise ValueError("File path must be relative")
+
+    parts = []
+    for segment in normalized.split("/"):
+        parts.append(validate_entry_name(segment, "File path segment"))
+    return "/".join(parts)
+
+
+def upload_path_parts(relative_path):
+    return relative_path.split("/")
+
+
+def upload_target_path(directory, relative_path):
+    return os.path.join(directory, *upload_path_parts(relative_path))
+
+
+def validate_upload_parent_path(directory, relative_path):
+    current = directory
+    for part in upload_path_parts(relative_path)[:-1]:
+        current = os.path.join(current, part)
+        try:
+            parent_lstat = os.lstat(current)
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(parent_lstat.st_mode):
+            raise ValueError("Parent path exists and is not a directory")
+
+
+def ensure_upload_parent_path(directory, relative_path):
+    current = directory
+    for part in upload_path_parts(relative_path)[:-1]:
+        current = os.path.join(current, part)
+        try:
+            os.mkdir(current)
+        except FileExistsError:
+            pass
+        parent_lstat = os.lstat(current)
+        if not stat.S_ISDIR(parent_lstat.st_mode):
+            raise NotADirectoryError(f"{current} exists and is not a directory")
+    return current
+
+
+def parse_multipart_boundary(content_type):
+    header = f"Content-Type: {content_type}\r\n\r\n".encode("utf-8", "replace")
+    message = BytesHeaderParser(policy=policy.default).parsebytes(header)
+    boundary = message.get_boundary()
+    if not boundary:
+        raise ValueError("Missing multipart boundary")
+    try:
+        return boundary.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ValueError("Multipart boundary must be ASCII") from exc
+
+
+def strip_line_ending(value):
+    if value.endswith(b"\r\n"):
+        return value[:-2]
+    if value.endswith(b"\n"):
+        return value[:-1]
+    return value
 
 
 def normalize_path(value):
     if not value:
         return "/"
-    value = unquote(value)
     value = value.replace("\x00", "")
     if value.startswith("~"):
         value = os.path.expanduser(value)
@@ -124,6 +221,93 @@ def static_path(request_path):
     return candidate
 
 
+def require_directory(handler, target):
+    try:
+        directory_stat = os.stat(target)
+    except OSError as exc:
+        safe_error(handler, HTTPStatus.NOT_FOUND, str(exc))
+        return None
+
+    if not stat.S_ISDIR(directory_stat.st_mode):
+        safe_error(handler, HTTPStatus.BAD_REQUEST, "Path is not a directory")
+        return None
+    return directory_stat
+
+
+def require_movable_entry(handler, target, action):
+    basename = os.path.basename(target.rstrip(os.sep))
+    if not basename:
+        safe_error(handler, HTTPStatus.BAD_REQUEST, f"Root directory cannot be {action}")
+        return None
+
+    try:
+        entry_lstat = os.lstat(target)
+    except OSError as exc:
+        safe_error(handler, HTTPStatus.NOT_FOUND, str(exc))
+        return None
+
+    is_regular = stat.S_ISREG(entry_lstat.st_mode)
+    is_directory = stat.S_ISDIR(entry_lstat.st_mode)
+    is_symlink = stat.S_ISLNK(entry_lstat.st_mode)
+    if not (is_regular or is_directory or is_symlink):
+        safe_error(
+            handler,
+            HTTPStatus.BAD_REQUEST,
+            "Only regular files, directories, and symlinks can be changed",
+        )
+        return None
+    return basename, entry_lstat
+
+
+def path_exists(path):
+    try:
+        os.lstat(path)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def move_path(source, destination):
+    try:
+        os.rename(source, destination)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        shutil.move(source, destination)
+
+
+def response_entry(path):
+    path_lstat = os.lstat(path)
+    kind = entry_kind(path_lstat)
+    navigable = kind == "directory"
+    target_kind = None
+    target_path = None
+
+    if kind == "symlink":
+        try:
+            target_path = os.path.realpath(path)
+            target_stat = os.stat(path)
+            target_kind = entry_kind(target_stat)
+            navigable = stat.S_ISDIR(target_stat.st_mode)
+        except OSError:
+            target_kind = "missing"
+
+    return {
+        "name": os.path.basename(path),
+        "path": path,
+        "kind": kind,
+        "targetKind": target_kind,
+        "targetPath": target_path,
+        "navigable": navigable,
+        "size": path_lstat.st_size,
+        "mtime": iso_mtime(path_lstat.st_mtime),
+        "mtimeNs": path_lstat.st_mtime_ns,
+        "mode": human_mode(path_lstat.st_mode),
+        "uid": path_lstat.st_uid,
+        "gid": path_lstat.st_gid,
+    }
+
+
 class FileBrowserHandler(BaseHTTPRequestHandler):
     server_version = "LocalFileBrowser/1.0"
 
@@ -145,6 +329,16 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
             self.api_save()
         elif parsed.path == "/api/delete":
             self.api_delete()
+        elif parsed.path == "/api/rename":
+            self.api_rename()
+        elif parsed.path == "/api/move":
+            self.api_move()
+        elif parsed.path == "/api/create-folder":
+            self.api_create_folder()
+        elif parsed.path == "/api/create-file":
+            self.api_create_file()
+        elif parsed.path == "/api/upload":
+            self.api_upload()
         else:
             safe_error(self, HTTPStatus.NOT_FOUND, "Not found")
 
@@ -155,6 +349,8 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
 
         if path == "/api/list":
             self.api_list(query)
+        elif path == "/api/disk-usage":
+            self.api_disk_usage(query)
         elif path == "/api/preview":
             self.api_preview(query)
         elif path == "/api/raw":
@@ -266,6 +462,34 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
                 "parent": parent,
                 "entries": entries,
                 "errors": errors,
+            },
+        )
+
+    def api_disk_usage(self, query):
+        target = normalize_path(query_value(query, "path", "/"))
+        try:
+            os.stat(target)
+        except OSError as exc:
+            safe_error(self, HTTPStatus.NOT_FOUND, str(exc))
+            return
+
+        try:
+            usage = shutil.disk_usage(target)
+        except OSError as exc:
+            safe_error(self, HTTPStatus.FORBIDDEN, str(exc))
+            return
+
+        used = usage.total - usage.free
+        percent_used = (used / usage.total * 100) if usage.total else 0
+        safe_json(
+            self,
+            {
+                "ok": True,
+                "path": target,
+                "total": usage.total,
+                "used": used,
+                "free": usage.free,
+                "percentUsed": percent_used,
             },
         )
 
@@ -425,12 +649,23 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
             safe_error(self, HTTPStatus.NOT_FOUND, str(exc))
             return
 
-        if not (stat.S_ISREG(file_lstat.st_mode) or stat.S_ISLNK(file_lstat.st_mode)):
-            safe_error(self, HTTPStatus.BAD_REQUEST, "Only regular files and symlinks can be deleted")
+        is_regular = stat.S_ISREG(file_lstat.st_mode)
+        is_directory = stat.S_ISDIR(file_lstat.st_mode)
+        is_symlink = stat.S_ISLNK(file_lstat.st_mode)
+
+        if not (is_regular or is_directory or is_symlink):
+            safe_error(
+                self,
+                HTTPStatus.BAD_REQUEST,
+                "Only regular files, directories, and symlinks can be deleted",
+            )
             return
 
         try:
-            os.unlink(target)
+            if is_directory:
+                shutil.rmtree(target)
+            else:
+                os.unlink(target)
         except OSError as exc:
             safe_error(self, HTTPStatus.FORBIDDEN, str(exc))
             return
@@ -443,6 +678,397 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
                 "parent": os.path.dirname(target.rstrip("/")) or "/",
             },
         )
+
+    def api_rename(self):
+        body = self.read_json_body()
+        if body is None:
+            return
+
+        target = normalize_path(body.get("path", ""))
+        entry_info = require_movable_entry(self, target, "renamed")
+        if entry_info is None:
+            return
+        old_name, _ = entry_info
+
+        try:
+            new_name = validate_entry_name(body.get("name"), "New name")
+        except ValueError as exc:
+            safe_error(self, HTTPStatus.BAD_REQUEST, str(exc))
+            return
+
+        parent = os.path.dirname(target.rstrip(os.sep)) or os.sep
+        destination = os.path.join(parent, new_name)
+        if destination == target:
+            safe_json(
+                self,
+                {
+                    "ok": True,
+                    "path": target,
+                    "oldPath": target,
+                    "parent": parent,
+                    "entry": response_entry(target),
+                },
+            )
+            return
+
+        try:
+            destination_exists = path_exists(destination)
+        except OSError as exc:
+            safe_error(self, HTTPStatus.FORBIDDEN, str(exc))
+            return
+        if destination_exists:
+            safe_error(self, HTTPStatus.CONFLICT, "A file or folder already exists with that name")
+            return
+
+        try:
+            os.rename(target, destination)
+            renamed = response_entry(destination)
+        except FileExistsError:
+            safe_error(self, HTTPStatus.CONFLICT, "A file or folder already exists with that name")
+            return
+        except OSError as exc:
+            safe_error(self, HTTPStatus.FORBIDDEN, str(exc))
+            return
+
+        safe_json(
+            self,
+            {
+                "ok": True,
+                "path": destination,
+                "oldPath": target,
+                "oldName": old_name,
+                "parent": parent,
+                "entry": renamed,
+            },
+        )
+
+    def api_move(self):
+        body = self.read_json_body()
+        if body is None:
+            return
+
+        target = normalize_path(body.get("path", ""))
+        entry_info = require_movable_entry(self, target, "moved")
+        if entry_info is None:
+            return
+        name, entry_lstat = entry_info
+
+        destination_directory = normalize_path(body.get("directory", ""))
+        if require_directory(self, destination_directory) is None:
+            return
+
+        old_parent = os.path.dirname(target.rstrip(os.sep)) or os.sep
+        destination = os.path.join(destination_directory, name)
+        if destination == target:
+            safe_json(
+                self,
+                {
+                    "ok": True,
+                    "path": target,
+                    "oldPath": target,
+                    "parent": old_parent,
+                    "targetDirectory": destination_directory,
+                    "entry": response_entry(target),
+                },
+            )
+            return
+
+        if stat.S_ISDIR(entry_lstat.st_mode):
+            source_real = os.path.realpath(target)
+            destination_parent_real = os.path.realpath(destination_directory)
+            if os.path.commonpath([source_real, destination_parent_real]) == source_real:
+                safe_error(self, HTTPStatus.BAD_REQUEST, "A folder cannot be moved into itself")
+                return
+
+        try:
+            destination_exists = path_exists(destination)
+        except OSError as exc:
+            safe_error(self, HTTPStatus.FORBIDDEN, str(exc))
+            return
+        if destination_exists:
+            safe_error(
+                self,
+                HTTPStatus.CONFLICT,
+                "A file or folder already exists with that name in the target directory",
+            )
+            return
+
+        try:
+            move_path(target, destination)
+            moved = response_entry(destination)
+        except FileExistsError:
+            safe_error(
+                self,
+                HTTPStatus.CONFLICT,
+                "A file or folder already exists with that name in the target directory",
+            )
+            return
+        except OSError as exc:
+            safe_error(self, HTTPStatus.FORBIDDEN, str(exc))
+            return
+
+        safe_json(
+            self,
+            {
+                "ok": True,
+                "path": destination,
+                "oldPath": target,
+                "parent": old_parent,
+                "targetDirectory": destination_directory,
+                "entry": moved,
+            },
+        )
+
+    def api_create_folder(self):
+        body = self.read_json_body()
+        if body is None:
+            return
+
+        directory = normalize_path(body.get("path", "/"))
+        if require_directory(self, directory) is None:
+            return
+
+        try:
+            name = validate_entry_name(body.get("name"), "Folder name")
+        except ValueError as exc:
+            safe_error(self, HTTPStatus.BAD_REQUEST, str(exc))
+            return
+
+        target = os.path.join(directory, name)
+        try:
+            os.mkdir(target)
+            created = response_entry(target)
+        except FileExistsError:
+            safe_error(self, HTTPStatus.CONFLICT, "A file or folder already exists with that name")
+            return
+        except OSError as exc:
+            safe_error(self, HTTPStatus.FORBIDDEN, str(exc))
+            return
+
+        safe_json(self, {"ok": True, "path": target, "parent": directory, "entry": created})
+
+    def api_create_file(self):
+        body = self.read_json_body()
+        if body is None:
+            return
+
+        directory = normalize_path(body.get("path", "/"))
+        if require_directory(self, directory) is None:
+            return
+
+        try:
+            name = validate_entry_name(body.get("name"), "File name")
+        except ValueError as exc:
+            safe_error(self, HTTPStatus.BAD_REQUEST, str(exc))
+            return
+
+        text = body.get("text", "")
+        if not isinstance(text, str):
+            safe_error(self, HTTPStatus.BAD_REQUEST, "Text must be a string")
+            return
+
+        encoded = text.encode("utf-8")
+        if len(encoded) > TEXT_LIMIT:
+            safe_error(self, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Text is larger than 1 MB")
+            return
+
+        target = os.path.join(directory, name)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+
+        try:
+            fd = os.open(target, flags, 0o666)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            created = response_entry(target)
+        except FileExistsError:
+            safe_error(self, HTTPStatus.CONFLICT, "A file or folder already exists with that name")
+            return
+        except OSError as exc:
+            safe_error(self, HTTPStatus.FORBIDDEN, str(exc))
+            return
+
+        safe_json(self, {"ok": True, "path": target, "parent": directory, "entry": created})
+
+    def api_upload(self):
+        content_type = self.headers.get("Content-Type", "")
+        if not content_type.lower().startswith("multipart/form-data"):
+            safe_error(self, HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "Expected multipart/form-data")
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            safe_error(self, HTTPStatus.BAD_REQUEST, "Invalid Content-Length")
+            return
+
+        if length <= 0:
+            safe_error(self, HTTPStatus.BAD_REQUEST, "Missing request body")
+            return
+
+        try:
+            fields, file_fields = self.read_multipart_form(content_type, length)
+        except (OSError, ValueError) as exc:
+            safe_error(self, HTTPStatus.BAD_REQUEST, str(exc))
+            return
+
+        try:
+            directory = normalize_path(self.first_form_value(fields, "path", "/"))
+            if require_directory(self, directory) is None:
+                return
+
+            overwrite = self.first_form_value(fields, "overwrite", "").lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }
+            if not file_fields:
+                safe_error(self, HTTPStatus.BAD_REQUEST, "No files were selected")
+                return
+
+            validated_fields = []
+            planned = []
+            seen_paths = set()
+            conflicts = []
+            errors = []
+
+            for field in file_fields:
+                try:
+                    relative_path = validate_upload_path(field.filename)
+                except ValueError as exc:
+                    errors.append({"name": field.filename or "", "error": str(exc)})
+                    continue
+
+                if relative_path in seen_paths:
+                    errors.append({"name": relative_path, "error": "Duplicate file path in upload"})
+                    continue
+                seen_paths.add(relative_path)
+                validated_fields.append((field, relative_path))
+
+            for _, relative_path in validated_fields:
+                parts = upload_path_parts(relative_path)
+                parent_conflict = next(
+                    (
+                        "/".join(parts[:index])
+                        for index in range(1, len(parts))
+                        if "/".join(parts[:index]) in seen_paths
+                    ),
+                    None,
+                )
+                if parent_conflict:
+                    errors.append(
+                        {
+                            "name": relative_path,
+                            "error": f"Parent path is also selected as a file: {parent_conflict}",
+                        }
+                    )
+
+            for field, relative_path in validated_fields:
+                try:
+                    validate_upload_parent_path(directory, relative_path)
+                except ValueError as exc:
+                    errors.append({"name": relative_path, "error": str(exc)})
+                    continue
+
+                target = upload_target_path(directory, relative_path)
+                try:
+                    existing = os.lstat(target)
+                    if not stat.S_ISREG(existing.st_mode):
+                        errors.append(
+                            {
+                                "name": relative_path,
+                                "error": "Target exists and is not a regular file",
+                            }
+                        )
+                    elif not overwrite:
+                        conflicts.append(relative_path)
+                    else:
+                        planned.append((field, target, relative_path))
+                except FileNotFoundError:
+                    planned.append((field, target, relative_path))
+                except OSError as exc:
+                    errors.append({"name": relative_path, "error": str(exc)})
+
+            if errors:
+                safe_json(
+                    self,
+                    {
+                        "error": "One or more files could not be uploaded",
+                        "errors": errors,
+                        "conflicts": conflicts,
+                        "path": directory,
+                    },
+                    HTTPStatus.BAD_REQUEST,
+                )
+                return
+
+            if conflicts:
+                safe_json(
+                    self,
+                    {
+                        "error": "One or more files already exist",
+                        "conflicts": conflicts,
+                        "path": directory,
+                    },
+                    HTTPStatus.CONFLICT,
+                )
+                return
+
+            uploaded = []
+            flags = os.O_WRONLY | os.O_CREAT
+            flags |= os.O_TRUNC if overwrite else os.O_EXCL
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+
+            for field, target, relative_path in planned:
+                try:
+                    field.file.seek(0)
+                    ensure_upload_parent_path(directory, relative_path)
+                    fd = os.open(target, flags, 0o666)
+                    with os.fdopen(fd, "wb") as handle:
+                        shutil.copyfileobj(field.file, handle, COPY_CHUNK)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    uploaded.append(response_entry(target))
+                except FileExistsError:
+                    safe_json(
+                        self,
+                        {
+                            "error": f"{relative_path} already exists",
+                            "conflicts": [relative_path],
+                            "uploaded": uploaded,
+                            "path": directory,
+                        },
+                        HTTPStatus.CONFLICT,
+                    )
+                    return
+                except OSError as exc:
+                    safe_json(
+                        self,
+                        {
+                            "error": str(exc),
+                            "uploaded": uploaded,
+                            "path": directory,
+                        },
+                        HTTPStatus.FORBIDDEN,
+                    )
+                    return
+
+            safe_json(
+                self,
+                {
+                    "ok": True,
+                    "path": directory,
+                    "uploaded": uploaded,
+                },
+            )
+        finally:
+            for field in file_fields:
+                field.file.close()
 
     def api_file(self, query, inline):
         target = normalize_path(query_value(query, "path", ""))
@@ -546,6 +1172,133 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
             return None
         return payload
 
+    def read_multipart_form(self, content_type, length):
+        boundary = parse_multipart_boundary(content_type)
+        boundary_line = b"--" + boundary
+        final_boundary_line = boundary_line + b"--"
+        remaining = length
+
+        def read_line(limit):
+            nonlocal remaining
+            if remaining <= 0:
+                return b""
+            line = self.rfile.readline(min(limit, remaining))
+            remaining -= len(line)
+            return line
+
+        def boundary_marker(line):
+            stripped = strip_line_ending(line)
+            if stripped == boundary_line:
+                return "part"
+            if stripped == final_boundary_line:
+                return "final"
+            return None
+
+        first = read_line(MULTIPART_HEADER_LIMIT)
+        marker = boundary_marker(first)
+        if marker == "final":
+            return {}, []
+        if marker != "part":
+            raise ValueError("Invalid multipart body")
+
+        fields = {}
+        files = []
+        final = False
+
+        try:
+            while not final:
+                headers = self.read_multipart_headers(read_line)
+                params = dict(headers.get_params(header="content-disposition") or [])
+                if params.get("form-data") is not None:
+                    name = params.get("name")
+                    filename = params.get("filename")
+                else:
+                    name = None
+                    filename = None
+
+                if filename is None:
+                    value, final = self.read_multipart_field(read_line, boundary_marker)
+                    if name:
+                        fields.setdefault(name, []).append(value)
+                else:
+                    handle = tempfile.TemporaryFile("w+b")
+                    try:
+                        final = self.read_multipart_file(read_line, boundary_marker, handle)
+                        if filename:
+                            files.append(UploadedFile(filename, handle))
+                        else:
+                            handle.close()
+                    except Exception:
+                        handle.close()
+                        raise
+        except Exception:
+            for uploaded in files:
+                uploaded.file.close()
+            raise
+
+        return fields, files
+
+    @staticmethod
+    def read_multipart_headers(read_line):
+        raw = bytearray()
+        while True:
+            line = read_line(MULTIPART_HEADER_LIMIT)
+            if not line:
+                raise ValueError("Unexpected end of multipart headers")
+            if len(line) >= MULTIPART_HEADER_LIMIT and not line.endswith(b"\n"):
+                raise ValueError("Multipart header line is too long")
+            if line in (b"\r\n", b"\n"):
+                break
+            raw.extend(line)
+            if len(raw) > MULTIPART_HEADER_LIMIT:
+                raise ValueError("Multipart headers are too large")
+        return BytesHeaderParser(policy=policy.default).parsebytes(bytes(raw))
+
+    @staticmethod
+    def read_multipart_field(read_line, boundary_marker):
+        buffer = bytearray()
+        final = FileBrowserHandler.read_multipart_part(
+            read_line,
+            boundary_marker,
+            lambda chunk: FileBrowserHandler.append_form_field(buffer, chunk),
+        )
+        return buffer.decode("utf-8", errors="replace"), final
+
+    @staticmethod
+    def append_form_field(buffer, chunk):
+        if len(buffer) + len(chunk) > FORM_FIELD_LIMIT:
+            raise ValueError("Multipart field is too large")
+        buffer.extend(chunk)
+
+    @staticmethod
+    def read_multipart_file(read_line, boundary_marker, handle):
+        return FileBrowserHandler.read_multipart_part(read_line, boundary_marker, handle.write)
+
+    @staticmethod
+    def read_multipart_part(read_line, boundary_marker, write_chunk):
+        pending = None
+        while True:
+            line = read_line(COPY_CHUNK)
+            if not line:
+                raise ValueError("Unexpected end of multipart body")
+
+            marker = boundary_marker(line)
+            if marker:
+                if pending is not None:
+                    write_chunk(strip_line_ending(pending))
+                return marker == "final"
+
+            if pending is not None:
+                write_chunk(pending)
+            pending = line
+
+    @staticmethod
+    def first_form_value(fields, name, default=""):
+        values = fields.get(name)
+        if not values:
+            return default
+        return values[0]
+
     @staticmethod
     def safe_header_filename(filename):
         escaped = filename.encode("ascii", "ignore").decode("ascii") or "download"
@@ -587,7 +1340,7 @@ def parse_args():
 def main():
     args = parse_args()
     address = (args.host, args.port)
-    server = ThreadingHTTPServer(address, FileBrowserHandler)
+    server = ReusableThreadingHTTPServer(address, FileBrowserHandler)
     print(f"Serving local file browser on http://{args.host}:{args.port}", flush=True)
     print("Use Ctrl+C to stop.", flush=True)
     try:

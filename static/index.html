@@ -26,15 +26,38 @@
       <section class="workspace">
         <aside class="browser-pane">
           <div class="pane-toolbar">
-            <button
-              id="upButton"
-              class="button-ghost icon-button"
-              type="button"
-              aria-label="Up"
-              title="Up"
-            >
-              <span class="up-icon" aria-hidden="true"></span>
-            </button>
+            <div class="pane-actions">
+              <button
+                id="upButton"
+                class="button-ghost icon-button"
+                type="button"
+                aria-label="Up"
+                title="Up"
+              >
+                <span class="up-icon" aria-hidden="true"></span>
+              </button>
+              <button id="uploadButton" class="button-secondary toolbar-button" type="button">
+                Upload
+              </button>
+              <button id="uploadFolderButton" class="button-secondary toolbar-button" type="button">
+                Upload Folder
+              </button>
+              <button id="newFolderButton" class="button-secondary toolbar-button" type="button">
+                Folder
+              </button>
+              <button id="newFileButton" class="button-secondary toolbar-button" type="button">
+                File
+              </button>
+            </div>
+            <input id="uploadInput" class="sr-only" type="file" multiple />
+            <input
+              id="uploadFolderInput"
+              class="sr-only"
+              type="file"
+              multiple
+              webkitdirectory
+              directory
+            />
             <input id="filterInput" autocomplete="off" placeholder="Filter" />
           </div>
           <div class="table-wrap">
@@ -50,7 +73,26 @@
               <tbody id="fileRows"></tbody>
             </table>
           </div>
-          <div id="listStatus" class="status-line"></div>
+          <div class="status-footer">
+            <div id="listStatus" class="status-line"></div>
+            <div id="uploadProgress" class="upload-progress" hidden>
+              <div class="upload-progress-meta">
+                <span id="uploadProgressText">Preparing upload</span>
+                <span id="uploadProgressPercent">0%</span>
+              </div>
+              <div
+                id="uploadProgressTrack"
+                class="upload-progress-track"
+                role="progressbar"
+                aria-label="Upload progress"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                aria-valuenow="0"
+              >
+                <div id="uploadProgressBar" class="upload-progress-bar"></div>
+              </div>
+            </div>
+          </div>
         </aside>
 
         <section class="preview-pane">
@@ -62,6 +104,8 @@
             <div class="preview-actions">
               <button id="fullscreenButton" class="button-secondary" type="button">Fullscreen</button>
               <button id="editButton" class="button-secondary" type="button" disabled>Edit</button>
+              <button id="renameButton" class="button-secondary" type="button" disabled>Rename</button>
+              <button id="moveButton" class="button-secondary" type="button" disabled>Move</button>
               <button id="saveButton" class="button-primary" type="button" hidden>Save</button>
               <button id="cancelEditButton" class="button-secondary" type="button" hidden>Cancel</button>
               <button id="deleteButton" class="button-danger" type="button" disabled>Delete</button>
@@ -72,6 +116,9 @@
           <div id="previewBody" class="preview-body"></div>
         </section>
       </section>
+      <footer id="diskStatus" class="disk-status" aria-live="polite">
+        Disk usage loading
+      </footer>
     </main>
     <script src="/static/app.js" defer></script>
   </body>
