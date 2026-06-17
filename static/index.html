@@ -103,6 +103,7 @@
             </div>
             <div class="preview-actions">
               <button id="fullscreenButton" class="button-secondary" type="button">Fullscreen</button>
+              <button id="floatButton" class="button-secondary" type="button" disabled>Float</button>
               <button id="editButton" class="button-secondary" type="button" disabled>Edit</button>
               <button id="renameButton" class="button-secondary" type="button" disabled>Rename</button>
               <button id="moveButton" class="button-secondary" type="button" disabled>Move</button>
@@ -120,6 +121,7 @@
         Disk usage loading
       </footer>
     </main>
+    <div id="floatingLayer" class="floating-layer" aria-live="polite"></div>
     <script src="/static/app.js" defer></script>
   </body>
 </html>

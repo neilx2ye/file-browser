@@ -7,6 +7,9 @@ const state = {
   previewData: null,
   editMode: false,
   fullscreenFallback: false,
+  floatingWindows: new Map(),
+  nextFloatingId: 1,
+  floatingZIndex: 1200,
 };
 
 const pathInput = document.getElementById("pathInput");
@@ -36,13 +39,16 @@ const rawLink = document.getElementById("rawLink");
 const downloadLink = document.getElementById("downloadLink");
 const previewPane = document.querySelector(".preview-pane");
 const fullscreenButton = document.getElementById("fullscreenButton");
+const floatButton = document.getElementById("floatButton");
 const editButton = document.getElementById("editButton");
 const renameButton = document.getElementById("renameButton");
 const moveButton = document.getElementById("moveButton");
 const saveButton = document.getElementById("saveButton");
 const cancelEditButton = document.getElementById("cancelEditButton");
 const deleteButton = document.getElementById("deleteButton");
+const floatingLayer = document.getElementById("floatingLayer");
 const SESSION_PATH_KEY = "fileBrowser.currentPath";
+const DELETE_CONFIRMATION = "yes";
 
 function apiUrl(route, path) {
   const params = new URLSearchParams({ path });
@@ -194,6 +200,14 @@ function canEditSelected() {
   );
 }
 
+function canFloatSelected() {
+  return (
+    state.selectedEntry &&
+    ["file", "symlink"].includes(state.selectedEntry.kind) &&
+    state.previewData
+  );
+}
+
 function canManageSelected() {
   return (
     state.selectedEntry &&
@@ -213,6 +227,7 @@ function deleteTargetLabel(entry) {
 
 function updateActionState() {
   const editing = state.editMode;
+  floatButton.disabled = !canFloatSelected();
   editButton.disabled = !canEditSelected() || editing;
   renameButton.disabled = !canManageSelected() || editing;
   moveButton.disabled = !canManageSelected() || editing;
@@ -423,12 +438,16 @@ function setLinks(path, enabled) {
   }
 }
 
-function setPreviewMessage(message, className = "empty-state") {
-  previewBody.innerHTML = "";
+function renderPreviewMessage(target, message, className = "empty-state") {
+  target.innerHTML = "";
   const div = document.createElement("div");
   div.className = className;
   div.textContent = message;
-  previewBody.appendChild(div);
+  target.appendChild(div);
+}
+
+function setPreviewMessage(message, className = "empty-state") {
+  renderPreviewMessage(previewBody, message, className);
   updateActionState();
 }
 
@@ -436,14 +455,14 @@ function updateSelectedMeta(data, suffix = "") {
   selectedMeta.textContent = `${data.path} | ${formatSize(data.size, "file")} | ${data.mode} | ${data.mime}${suffix}`;
 }
 
-function renderTextPreview(data) {
-  previewBody.innerHTML = "";
+function renderTextPreview(data, target = previewBody) {
+  target.innerHTML = "";
   const pre = document.createElement("pre");
   pre.className = "text-preview";
   pre.textContent = data.truncated
     ? `${data.text}\n\n[truncated at 1 MB]`
     : data.text;
-  previewBody.appendChild(pre);
+  target.appendChild(pre);
 }
 
 function renderTextEditor(data) {
@@ -461,6 +480,15 @@ function renderTextEditor(data) {
 
 function currentEditorText() {
   return previewBody.querySelector(".editor-textarea")?.value ?? "";
+}
+
+function selectedFloatingPreviewData() {
+  if (!state.previewData) return null;
+  const data = { ...state.previewData };
+  if (state.editMode && data.type === "text") {
+    data.text = currentEditorText();
+  }
+  return data;
 }
 
 function hasUnsavedEdit() {
@@ -573,9 +601,9 @@ function renderMetadata(data) {
   return grid;
 }
 
-function renderMediaPreview(entry, data) {
+function renderMediaPreview(entry, data, target = previewBody) {
   const url = apiUrl("/api/raw", entry.path);
-  previewBody.innerHTML = "";
+  target.innerHTML = "";
 
   if (data.mime?.startsWith("image/")) {
     const wrap = document.createElement("div");
@@ -584,7 +612,7 @@ function renderMediaPreview(entry, data) {
     img.src = url;
     img.alt = entry.name;
     wrap.appendChild(img);
-    previewBody.appendChild(wrap);
+    target.appendChild(wrap);
     return true;
   }
 
@@ -592,7 +620,7 @@ function renderMediaPreview(entry, data) {
     const iframe = document.createElement("iframe");
     iframe.className = "pdf-preview";
     iframe.src = url;
-    previewBody.appendChild(iframe);
+    target.appendChild(iframe);
     return true;
   }
 
@@ -603,7 +631,7 @@ function renderMediaPreview(entry, data) {
     video.src = url;
     video.controls = true;
     wrap.appendChild(video);
-    previewBody.appendChild(wrap);
+    target.appendChild(wrap);
     return true;
   }
 
@@ -614,11 +642,202 @@ function renderMediaPreview(entry, data) {
     audio.src = url;
     audio.controls = true;
     wrap.appendChild(audio);
-    previewBody.appendChild(wrap);
+    target.appendChild(wrap);
     return true;
   }
 
   return false;
+}
+
+function renderBinaryPreview(data, target = previewBody) {
+  target.innerHTML = "";
+  const wrap = document.createElement("div");
+  wrap.className = "binary-state";
+  wrap.appendChild(renderMetadata(data));
+  target.appendChild(wrap);
+}
+
+function renderPreviewContent(entry, data, target = previewBody) {
+  if (renderMediaPreview(entry, data, target)) return;
+
+  if (data.type === "text") {
+    renderTextPreview(data, target);
+  } else {
+    renderBinaryPreview(data, target);
+  }
+}
+
+function clamp(value, min, max) {
+  if (max < min) return min;
+  return Math.min(Math.max(value, min), max);
+}
+
+function floatingPreviewMeta(data) {
+  return `${data.path} | ${formatSize(data.size, "file")} | ${data.mode} | ${data.mime}`;
+}
+
+function floatingWindowRect(windowId) {
+  const margin = 16;
+  const viewportWidth = document.documentElement.clientWidth || window.innerWidth;
+  const viewportHeight = document.documentElement.clientHeight || window.innerHeight;
+  const availableWidth = Math.max(260, viewportWidth - margin * 2);
+  const availableHeight = Math.max(260, viewportHeight - margin * 2);
+  const width = Math.min(780, availableWidth, Math.max(360, Math.floor(viewportWidth * 0.58)));
+  const height = Math.min(640, availableHeight, Math.max(300, Math.floor(viewportHeight * 0.68)));
+  const offset = ((windowId - 1) % 8) * 30;
+
+  return {
+    left: clamp(96 + offset, margin, viewportWidth - width - margin),
+    top: clamp(92 + offset, margin, viewportHeight - height - margin),
+    width,
+    height,
+  };
+}
+
+function bringFloatingWindowToFront(windowEl) {
+  state.floatingZIndex += 1;
+  windowEl.style.zIndex = String(state.floatingZIndex);
+}
+
+function closeFloatingWindow(windowId) {
+  const previewWindow = state.floatingWindows.get(windowId);
+  if (!previewWindow) return;
+  previewWindow.element.remove();
+  state.floatingWindows.delete(windowId);
+}
+
+function makeFloatingWindowDraggable(windowEl, handle) {
+  let drag = null;
+
+  handle.addEventListener("pointerdown", (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (event.button !== 0 || target?.closest("a, button")) return;
+    const rect = windowEl.getBoundingClientRect();
+    drag = {
+      pointerId: event.pointerId,
+      offsetX: event.clientX - rect.left,
+      offsetY: event.clientY - rect.top,
+      width: rect.width,
+      height: rect.height,
+    };
+    bringFloatingWindowToFront(windowEl);
+    handle.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  });
+
+  handle.addEventListener("pointermove", (event) => {
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    const viewportWidth = document.documentElement.clientWidth || window.innerWidth;
+    const viewportHeight = document.documentElement.clientHeight || window.innerHeight;
+    const maxLeft = Math.max(0, viewportWidth - drag.width);
+    const maxTop = Math.max(0, viewportHeight - 48);
+    windowEl.style.left = `${clamp(event.clientX - drag.offsetX, 0, maxLeft)}px`;
+    windowEl.style.top = `${clamp(event.clientY - drag.offsetY, 0, maxTop)}px`;
+  });
+
+  const stopDrag = (event) => {
+    if (!drag || event.pointerId !== drag.pointerId) return;
+    drag = null;
+    if (handle.hasPointerCapture(event.pointerId)) {
+      handle.releasePointerCapture(event.pointerId);
+    }
+  };
+
+  handle.addEventListener("pointerup", stopDrag);
+  handle.addEventListener("pointercancel", stopDrag);
+}
+
+function createFloatingPreviewWindow(entry) {
+  const windowId = state.nextFloatingId;
+  state.nextFloatingId += 1;
+
+  const rect = floatingWindowRect(windowId);
+  const windowEl = document.createElement("section");
+  windowEl.className = "floating-window";
+  windowEl.setAttribute("role", "dialog");
+  windowEl.setAttribute("aria-label", `Floating preview: ${entry.name}`);
+  windowEl.style.left = `${rect.left}px`;
+  windowEl.style.top = `${rect.top}px`;
+  windowEl.style.width = `${rect.width}px`;
+  windowEl.style.height = `${rect.height}px`;
+
+  const header = document.createElement("div");
+  header.className = "floating-head";
+
+  const title = document.createElement("div");
+  title.className = "floating-title";
+
+  const name = document.createElement("div");
+  name.className = "floating-name";
+  name.textContent = entry.name;
+  name.title = entry.path;
+
+  const meta = document.createElement("div");
+  meta.className = "floating-meta";
+  meta.textContent = entry.path;
+
+  title.append(name, meta);
+
+  const actions = document.createElement("div");
+  actions.className = "floating-actions";
+
+  const raw = document.createElement("a");
+  raw.className = "button-like button-secondary floating-action";
+  raw.href = apiUrl("/api/raw", entry.path);
+  raw.target = "_blank";
+  raw.rel = "noreferrer";
+  raw.textContent = "Raw";
+
+  const download = document.createElement("a");
+  download.className = "button-like button-primary floating-action";
+  download.href = apiUrl("/api/download", entry.path);
+  download.textContent = "Download";
+
+  const close = document.createElement("button");
+  close.className = "button-secondary floating-action";
+  close.type = "button";
+  close.textContent = "Close";
+  close.addEventListener("click", () => closeFloatingWindow(windowId));
+
+  actions.append(raw, download, close);
+  header.append(title, actions);
+
+  const body = document.createElement("div");
+  body.className = "floating-body";
+  renderPreviewMessage(body, "Loading");
+
+  windowEl.append(header, body);
+  windowEl.addEventListener("pointerdown", () => bringFloatingWindowToFront(windowEl));
+  makeFloatingWindowDraggable(windowEl, header);
+
+  floatingLayer.appendChild(windowEl);
+  bringFloatingWindowToFront(windowEl);
+
+  const previewWindow = { element: windowEl, body, meta, path: entry.path };
+  state.floatingWindows.set(windowId, previewWindow);
+  return previewWindow;
+}
+
+async function openFloatingPreview(entry = state.selectedEntry, previewData = state.previewData) {
+  if (!entry || !["file", "symlink"].includes(entry.kind)) return;
+
+  const previewWindow = createFloatingPreviewWindow(entry);
+  let data = previewData?.path === entry.path ? { ...previewData } : null;
+
+  try {
+    if (!data) {
+      const response = await fetch(apiUrl("/api/preview", entry.path));
+      data = await response.json();
+      if (!response.ok) throw new Error(data.error || response.statusText);
+    }
+
+    previewWindow.meta.textContent = floatingPreviewMeta(data);
+    renderPreviewContent(entry, data, previewWindow.body);
+    listStatus.textContent = `Opened floating preview for ${entry.name}`;
+  } catch (error) {
+    renderPreviewMessage(previewWindow.body, error.message, "error-state");
+    listStatus.textContent = error.message;
+  }
 }
 
 async function previewFile(entry) {
@@ -640,20 +859,7 @@ async function previewFile(entry) {
     state.previewData = data;
     updateSelectedEntryFromPreview(data);
     updateSelectedMeta(data);
-    if (renderMediaPreview(entry, data)) {
-      updateActionState();
-      return data;
-    }
-
-    if (data.type === "text") {
-      renderTextPreview(data);
-    } else {
-      previewBody.innerHTML = "";
-      const wrap = document.createElement("div");
-      wrap.className = "binary-state";
-      wrap.appendChild(renderMetadata(data));
-      previewBody.appendChild(wrap);
-    }
+    renderPreviewContent(entry, data);
     updateActionState();
     return data;
   } catch (error) {
@@ -1023,6 +1229,12 @@ downloadLink.addEventListener("click", (event) => {
   if (!downloadLink.href) event.preventDefault();
 });
 
+floatButton.addEventListener("click", () => {
+  if (canFloatSelected()) {
+    openFloatingPreview(state.selectedEntry, selectedFloatingPreviewData());
+  }
+});
+
 fullscreenButton.addEventListener("click", async () => {
   try {
     if (document.fullscreenElement) {
@@ -1098,10 +1310,11 @@ deleteButton.addEventListener("click", async () => {
   if (!canDeleteSelected()) return;
   const name = state.selectedEntry.name;
   const label = deleteTargetLabel(state.selectedEntry);
-  const confirmation = window.prompt(`Type "${name}" to delete this ${label}.`);
+  const confirmation = window.prompt(`Type "${DELETE_CONFIRMATION}" to delete this ${label}: ${name}.`);
   if (confirmation === null) return;
-  if (confirmation !== name) {
-    listStatus.textContent = "Delete cancelled: name did not match";
+  const normalizedConfirmation = confirmation.trim().toLowerCase();
+  if (normalizedConfirmation !== DELETE_CONFIRMATION) {
+    listStatus.textContent = `Delete cancelled: type ${DELETE_CONFIRMATION} to confirm`;
     return;
   }
 
@@ -1109,7 +1322,7 @@ deleteButton.addEventListener("click", async () => {
   try {
     const result = await postJson("/api/delete", {
       path: state.selectedEntry.path,
-      confirmName: confirmation,
+      confirmDelete: normalizedConfirmation,
     });
     await loadDirectory(result.parent || state.cwd);
     listStatus.textContent = `Deleted ${name}`;

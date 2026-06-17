@@ -28,6 +28,7 @@ JSON_BODY_LIMIT = TEXT_LIMIT + 4096
 COPY_CHUNK = 1024 * 512
 FORM_FIELD_LIMIT = 64 * 1024
 MULTIPART_HEADER_LIMIT = 64 * 1024
+DELETE_CONFIRMATION = "yes"
 
 
 class UploadedFile:
@@ -636,11 +637,18 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
             return
 
         target = normalize_path(body.get("path", ""))
-        confirm_name = body.get("confirmName")
+        confirm_delete = body.get("confirmDelete")
         basename = os.path.basename(target)
 
-        if not basename or confirm_name != basename:
-            safe_error(self, HTTPStatus.BAD_REQUEST, "File name confirmation did not match")
+        if isinstance(confirm_delete, str):
+            confirm_delete = confirm_delete.strip().lower()
+
+        if not basename or confirm_delete != DELETE_CONFIRMATION:
+            safe_error(
+                self,
+                HTTPStatus.BAD_REQUEST,
+                f'Delete confirmation must be "{DELETE_CONFIRMATION}"',
+            )
             return
 
         try:
