@@ -49,6 +49,10 @@ const deleteButton = document.getElementById("deleteButton");
 const floatingLayer = document.getElementById("floatingLayer");
 const SESSION_PATH_KEY = "fileBrowser.currentPath";
 const DELETE_CONFIRMATION = "yes";
+const MARKDOWN_EXTENSIONS = new Set(["md", "markdown", "mdown", "mkd", "mkdn"]);
+const MARKDOWN_LINK_SCHEMES = new Set(["http:", "https:", "mailto:", "tel:"]);
+const MARKDOWN_IMAGE_SCHEMES = new Set(["http:", "https:"]);
+let markdownHeadingIds = null;
 
 function apiUrl(route, path) {
   const params = new URLSearchParams({ path });
@@ -465,6 +469,615 @@ function renderTextPreview(data, target = previewBody) {
   target.appendChild(pre);
 }
 
+function isMarkdownPreview(data) {
+  if (data.type !== "text") return false;
+  const extension = extensionOf(data.name || data.path || "");
+  return MARKDOWN_EXTENSIONS.has(extension) || data.mime === "text/markdown";
+}
+
+function lineIndent(line) {
+  const match = line.match(/^ */);
+  return match ? match[0].length : 0;
+}
+
+function isBlankMarkdownLine(line) {
+  return /^\s*$/.test(line);
+}
+
+function markdownListItem(line) {
+  const match = line.match(/^(\s{0,12})([-+*]|\d+[.)])\s+(.*)$/);
+  if (!match) return null;
+  return {
+    indent: match[1].length,
+    marker: match[2],
+    ordered: /^\d/.test(match[2]),
+    content: match[3],
+  };
+}
+
+function isMarkdownFence(line) {
+  return line.match(/^\s{0,3}(`{3,}|~{3,})\s*(.*)$/);
+}
+
+function isMarkdownHeading(line) {
+  return line.match(/^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/);
+}
+
+function isMarkdownRule(line) {
+  return /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/.test(line);
+}
+
+function splitMarkdownTableRow(line) {
+  let text = line.trim();
+  if (text.startsWith("|")) text = text.slice(1);
+  if (text.endsWith("|")) text = text.slice(0, -1);
+
+  const cells = [];
+  let current = "";
+  let escaped = false;
+  for (const char of text) {
+    if (escaped) {
+      current += char;
+      escaped = false;
+      continue;
+    }
+    if (char === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (char === "|") {
+      cells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += char;
+  }
+  cells.push(current.trim());
+  return cells;
+}
+
+function markdownTableAlignments(line) {
+  const cells = splitMarkdownTableRow(line);
+  if (!cells.length) return null;
+  const alignments = [];
+  for (const cell of cells) {
+    if (!/^:?-{3,}:?$/.test(cell.trim())) return null;
+    if (cell.startsWith(":") && cell.endsWith(":")) {
+      alignments.push("center");
+    } else if (cell.endsWith(":")) {
+      alignments.push("right");
+    } else {
+      alignments.push("left");
+    }
+  }
+  return alignments;
+}
+
+function isMarkdownTable(lines, index, end) {
+  return (
+    index + 1 < end &&
+    lines[index].includes("|") &&
+    Boolean(markdownTableAlignments(lines[index + 1]))
+  );
+}
+
+function isMarkdownBlockStart(lines, index, end) {
+  const line = lines[index];
+  if (isBlankMarkdownLine(line)) return true;
+  if (isMarkdownFence(line)) return true;
+  if (isMarkdownHeading(line)) return true;
+  if (isMarkdownRule(line)) return true;
+  if (/^\s{0,3}>/.test(line)) return true;
+  if (markdownListItem(line)) return true;
+  if (lineIndent(line) >= 4) return true;
+  return isMarkdownTable(lines, index, end);
+}
+
+function normalizeMarkdownPath(path) {
+  const parts = path.split("/");
+  const stack = [];
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      stack.pop();
+      continue;
+    }
+    stack.push(part);
+  }
+  return `/${stack.join("/")}`;
+}
+
+function markdownBaseDir(basePath) {
+  const slash = basePath.lastIndexOf("/");
+  return slash > 0 ? basePath.slice(0, slash) : "/";
+}
+
+function resolveMarkdownLocalPath(basePath, href) {
+  const hashIndex = href.indexOf("#");
+  const pathPart = hashIndex >= 0 ? href.slice(0, hashIndex) : href;
+  const hash = hashIndex >= 0 ? href.slice(hashIndex) : "";
+  if (!pathPart) return hash || "";
+
+  const combined = pathPart.startsWith("/")
+    ? pathPart
+    : `${markdownBaseDir(basePath)}/${pathPart}`;
+  return `${apiUrl("/api/raw", normalizeMarkdownPath(combined))}${hash}`;
+}
+
+function safeMarkdownHref(href, basePath) {
+  const trimmed = href.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("#")) return trimmed;
+
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) || trimmed.startsWith("//")) {
+    try {
+      const url = new URL(trimmed, window.location.href);
+      return MARKDOWN_LINK_SCHEMES.has(url.protocol) ? url.href : "";
+    } catch {
+      return "";
+    }
+  }
+
+  return resolveMarkdownLocalPath(basePath, trimmed);
+}
+
+function safeMarkdownImageSrc(src, basePath) {
+  const trimmed = src.trim();
+  if (!trimmed) return "";
+
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) || trimmed.startsWith("//")) {
+    try {
+      const url = new URL(trimmed, window.location.href);
+      return MARKDOWN_IMAGE_SCHEMES.has(url.protocol) ? url.href : "";
+    } catch {
+      return "";
+    }
+  }
+
+  return resolveMarkdownLocalPath(basePath, trimmed);
+}
+
+function safeMarkdownAutolink(target) {
+  const trimmed = target.trim();
+  if (!trimmed) return "";
+
+  if (/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(trimmed)) {
+    return `mailto:${trimmed}`;
+  }
+
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) || trimmed.startsWith("//")) {
+    try {
+      const url = new URL(trimmed, window.location.href);
+      return MARKDOWN_LINK_SCHEMES.has(url.protocol) ? url.href : "";
+    } catch {
+      return "";
+    }
+  }
+
+  return "";
+}
+
+function shouldOpenMarkdownLinkInNewWindow(href) {
+  return !href.startsWith("#") && !href.startsWith("mailto:") && !href.startsWith("tel:");
+}
+
+function findMarkdownLinkEnd(text, openParenIndex) {
+  let depth = 0;
+  let quote = "";
+  for (let index = openParenIndex + 1; index < text.length; index += 1) {
+    const char = text[index];
+    if (char === "\\" && index + 1 < text.length) {
+      index += 1;
+      continue;
+    }
+    if (quote) {
+      if (char === quote) quote = "";
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (char === "(") {
+      depth += 1;
+      continue;
+    }
+    if (char === ")") {
+      if (depth === 0) return index;
+      depth -= 1;
+    }
+  }
+  return -1;
+}
+
+function parseMarkdownLinkTarget(rawTarget) {
+  let target = rawTarget.trim();
+  let title = "";
+  const titleMatch = target.match(/\s+["']([^"']*)["']\s*$/);
+  if (titleMatch) {
+    title = titleMatch[1];
+    target = target.slice(0, titleMatch.index).trim();
+  }
+  if (target.startsWith("<") && target.endsWith(">")) {
+    target = target.slice(1, -1).trim();
+  }
+  return { target, title };
+}
+
+function markdownHeadingId(text) {
+  const base =
+    text
+      .toLowerCase()
+      .replace(/[`*_~[\]()!]/g, "")
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "section";
+  if (!markdownHeadingIds) return base;
+
+  const count = markdownHeadingIds.get(base) || 0;
+  markdownHeadingIds.set(base, count + 1);
+  return count ? `${base}-${count + 1}` : base;
+}
+
+function appendMarkdownInline(parent, text, basePath) {
+  let index = 0;
+
+  const appendTextUntil = (nextIndex) => {
+    if (nextIndex > index) {
+      parent.appendChild(document.createTextNode(text.slice(index, nextIndex)));
+      index = nextIndex;
+    }
+  };
+
+  while (index < text.length) {
+    const rest = text.slice(index);
+
+    if (rest.startsWith("\\") && index + 1 < text.length) {
+      parent.appendChild(document.createTextNode(text[index + 1]));
+      index += 2;
+      continue;
+    }
+
+    if (rest.startsWith("\n")) {
+      parent.appendChild(document.createElement("br"));
+      index += 1;
+      continue;
+    }
+
+    if (rest.startsWith("`")) {
+      const close = text.indexOf("`", index + 1);
+      if (close > index + 1) {
+        const code = document.createElement("code");
+        code.textContent = text.slice(index + 1, close);
+        parent.appendChild(code);
+        index = close + 1;
+        continue;
+      }
+    }
+
+    if (rest.startsWith("![") || rest.startsWith("[")) {
+      const image = rest.startsWith("![");
+      const labelStart = index + (image ? 2 : 1);
+      const labelEnd = text.indexOf("]", labelStart);
+      if (labelEnd !== -1 && text[labelEnd + 1] === "(") {
+        const targetEnd = findMarkdownLinkEnd(text, labelEnd + 1);
+        if (targetEnd !== -1) {
+          const label = text.slice(labelStart, labelEnd);
+          const { target, title } = parseMarkdownLinkTarget(
+            text.slice(labelEnd + 2, targetEnd)
+          );
+
+          if (image) {
+            const src = safeMarkdownImageSrc(target, basePath);
+            if (src) {
+              const img = document.createElement("img");
+              img.src = src;
+              img.alt = label;
+              if (title) img.title = title;
+              parent.appendChild(img);
+            } else {
+              parent.appendChild(document.createTextNode(label));
+            }
+          } else {
+            const href = safeMarkdownHref(target, basePath);
+            if (href) {
+              const link = document.createElement("a");
+              link.href = href;
+              link.rel = "noreferrer";
+              if (shouldOpenMarkdownLinkInNewWindow(href)) link.target = "_blank";
+              if (title) link.title = title;
+              appendMarkdownInline(link, label, basePath);
+              parent.appendChild(link);
+            } else {
+              parent.appendChild(document.createTextNode(label));
+            }
+          }
+          index = targetEnd + 1;
+          continue;
+        }
+      }
+    }
+
+    const strongToken = rest.startsWith("**") ? "**" : rest.startsWith("__") ? "__" : "";
+    if (strongToken) {
+      const close = text.indexOf(strongToken, index + 2);
+      if (close > index + 2) {
+        const strong = document.createElement("strong");
+        appendMarkdownInline(strong, text.slice(index + 2, close), basePath);
+        parent.appendChild(strong);
+        index = close + 2;
+        continue;
+      }
+    }
+
+    if (rest.startsWith("~~")) {
+      const close = text.indexOf("~~", index + 2);
+      if (close > index + 2) {
+        const deleted = document.createElement("del");
+        appendMarkdownInline(deleted, text.slice(index + 2, close), basePath);
+        parent.appendChild(deleted);
+        index = close + 2;
+        continue;
+      }
+    }
+
+    const emphasisToken = rest[0] === "*" || rest[0] === "_" ? rest[0] : "";
+    if (emphasisToken) {
+      const close = text.indexOf(emphasisToken, index + 1);
+      if (close > index + 1) {
+        const emphasis = document.createElement("em");
+        appendMarkdownInline(emphasis, text.slice(index + 1, close), basePath);
+        parent.appendChild(emphasis);
+        index = close + 1;
+        continue;
+      }
+    }
+
+    if (rest.startsWith("<")) {
+      const close = text.indexOf(">", index + 1);
+      if (close > index + 1) {
+        const target = text.slice(index + 1, close);
+        const href = safeMarkdownAutolink(target);
+        if (href) {
+          const link = document.createElement("a");
+          link.href = href;
+          link.rel = "noreferrer";
+          if (shouldOpenMarkdownLinkInNewWindow(href)) link.target = "_blank";
+          link.textContent = target;
+          parent.appendChild(link);
+          index = close + 1;
+          continue;
+        }
+      }
+    }
+
+    const nextSpecial = text.slice(index + 1).search(/[\\`!\[*_~<\n]/);
+    appendTextUntil(nextSpecial === -1 ? text.length : index + 1 + nextSpecial);
+  }
+}
+
+function appendMarkdownParagraph(parent, text, basePath) {
+  const paragraph = document.createElement("p");
+  appendMarkdownInline(paragraph, text, basePath);
+  parent.appendChild(paragraph);
+}
+
+function renderMarkdownCodeBlock(parent, codeText, info = "") {
+  const pre = document.createElement("pre");
+  const code = document.createElement("code");
+  const language = info.trim().split(/\s+/)[0];
+  if (language) code.dataset.language = language;
+  code.textContent = codeText.replace(/\n$/, "");
+  pre.appendChild(code);
+  parent.appendChild(pre);
+}
+
+function renderMarkdownTable(parent, lines, start, end, basePath) {
+  const headers = splitMarkdownTableRow(lines[start]);
+  const alignments = markdownTableAlignments(lines[start + 1]) || [];
+  const tableWrap = document.createElement("div");
+  tableWrap.className = "markdown-table-wrap";
+  const table = document.createElement("table");
+  const thead = document.createElement("thead");
+  const headerRow = document.createElement("tr");
+
+  headers.forEach((header, cellIndex) => {
+    const th = document.createElement("th");
+    th.style.textAlign = alignments[cellIndex] || "left";
+    appendMarkdownInline(th, header, basePath);
+    headerRow.appendChild(th);
+  });
+
+  thead.appendChild(headerRow);
+  table.appendChild(thead);
+
+  const tbody = document.createElement("tbody");
+  let index = start + 2;
+  while (index < end && lines[index].includes("|") && !isBlankMarkdownLine(lines[index])) {
+    const row = document.createElement("tr");
+    const cells = splitMarkdownTableRow(lines[index]);
+    headers.forEach((_, cellIndex) => {
+      const td = document.createElement("td");
+      td.style.textAlign = alignments[cellIndex] || "left";
+      appendMarkdownInline(td, cells[cellIndex] || "", basePath);
+      row.appendChild(td);
+    });
+    tbody.appendChild(row);
+    index += 1;
+  }
+
+  table.appendChild(tbody);
+  tableWrap.appendChild(table);
+  parent.appendChild(tableWrap);
+  return index;
+}
+
+function renderMarkdownList(parent, lines, start, end, basePath) {
+  const first = markdownListItem(lines[start]);
+  const list = document.createElement(first.ordered ? "ol" : "ul");
+  let index = start;
+
+  if (first.ordered) {
+    const startNumber = Number.parseInt(first.marker, 10);
+    if (Number.isFinite(startNumber) && startNumber !== 1) {
+      list.start = startNumber;
+    }
+  }
+
+  while (index < end) {
+    const item = markdownListItem(lines[index]);
+    if (!item || item.indent !== first.indent || item.ordered !== first.ordered) break;
+
+    const li = document.createElement("li");
+    const itemLines = [item.content];
+    index += 1;
+
+    while (index < end) {
+      const nextItem = markdownListItem(lines[index]);
+      if (nextItem && nextItem.indent === first.indent) break;
+      if (nextItem && nextItem.indent < first.indent) break;
+      if (!isBlankMarkdownLine(lines[index]) && lineIndent(lines[index]) < first.indent + 2) break;
+      itemLines.push(lines[index].slice(Math.min(lines[index].length, first.indent + 2)));
+      index += 1;
+    }
+
+    const taskMatch = itemLines[0].match(/^\[([ xX])\]\s+(.*)$/);
+    if (taskMatch) {
+      li.className = "markdown-task";
+      const label = document.createElement("label");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.disabled = true;
+      checkbox.checked = taskMatch[1].toLowerCase() === "x";
+      const span = document.createElement("span");
+      appendMarkdownInline(span, taskMatch[2], basePath);
+      label.append(checkbox, span);
+      li.appendChild(label);
+      renderMarkdownBlocks(li, itemLines.slice(1).join("\n"), basePath);
+    } else {
+      renderMarkdownBlocks(li, itemLines.join("\n"), basePath);
+    }
+
+    list.appendChild(li);
+  }
+
+  parent.appendChild(list);
+  return index;
+}
+
+function renderMarkdownBlocks(parent, source, basePath) {
+  const lines = source.replace(/\r\n?/g, "\n").split("\n");
+  let index = 0;
+  const end = lines.length;
+
+  while (index < end) {
+    const line = lines[index];
+
+    if (isBlankMarkdownLine(line)) {
+      index += 1;
+      continue;
+    }
+
+    const fence = isMarkdownFence(line);
+    if (fence) {
+      const fenceToken = fence[1][0];
+      const fenceLength = fence[1].length;
+      const info = fence[2] || "";
+      const codeLines = [];
+      index += 1;
+      while (index < end) {
+        const closing = lines[index].match(/^\s{0,3}(`{3,}|~{3,})\s*$/);
+        if (closing && closing[1][0] === fenceToken && closing[1].length >= fenceLength) {
+          index += 1;
+          break;
+        }
+        codeLines.push(lines[index]);
+        index += 1;
+      }
+      renderMarkdownCodeBlock(parent, codeLines.join("\n"), info);
+      continue;
+    }
+
+    const heading = isMarkdownHeading(line);
+    if (heading) {
+      const level = heading[1].length;
+      const element = document.createElement(`h${level}`);
+      element.id = markdownHeadingId(heading[2]);
+      appendMarkdownInline(element, heading[2], basePath);
+      parent.appendChild(element);
+      index += 1;
+      continue;
+    }
+
+    if (isMarkdownRule(line)) {
+      parent.appendChild(document.createElement("hr"));
+      index += 1;
+      continue;
+    }
+
+    if (/^\s{0,3}>/.test(line)) {
+      const quoteLines = [];
+      while (index < end && (/^\s{0,3}>/.test(lines[index]) || isBlankMarkdownLine(lines[index]))) {
+        quoteLines.push(lines[index].replace(/^\s{0,3}>\s?/, ""));
+        index += 1;
+      }
+      const blockquote = document.createElement("blockquote");
+      renderMarkdownBlocks(blockquote, quoteLines.join("\n"), basePath);
+      parent.appendChild(blockquote);
+      continue;
+    }
+
+    if (isMarkdownTable(lines, index, end)) {
+      index = renderMarkdownTable(parent, lines, index, end, basePath);
+      continue;
+    }
+
+    if (markdownListItem(line)) {
+      index = renderMarkdownList(parent, lines, index, end, basePath);
+      continue;
+    }
+
+    if (lineIndent(line) >= 4) {
+      const codeLines = [];
+      while (index < end && (lineIndent(lines[index]) >= 4 || isBlankMarkdownLine(lines[index]))) {
+        codeLines.push(lines[index].slice(4));
+        index += 1;
+      }
+      renderMarkdownCodeBlock(parent, codeLines.join("\n"));
+      continue;
+    }
+
+    const paragraphLines = [line.trim()];
+    index += 1;
+    while (index < end && !isMarkdownBlockStart(lines, index, end)) {
+      paragraphLines.push(lines[index].trim());
+      index += 1;
+    }
+    appendMarkdownParagraph(parent, paragraphLines.join("\n"), basePath);
+  }
+}
+
+function renderMarkdownPreview(data, target = previewBody) {
+  target.innerHTML = "";
+  const article = document.createElement("article");
+  article.className = "markdown-preview";
+  const previousHeadingIds = markdownHeadingIds;
+  markdownHeadingIds = new Map();
+  try {
+    renderMarkdownBlocks(article, data.text || "", data.path || "/");
+  } finally {
+    markdownHeadingIds = previousHeadingIds;
+  }
+
+  if (data.truncated) {
+    const note = document.createElement("p");
+    note.className = "markdown-truncated-note";
+    note.textContent = "[truncated at 1 MB]";
+    article.appendChild(note);
+  }
+
+  target.appendChild(article);
+}
+
 function renderTextEditor(data) {
   state.editMode = true;
   previewBody.innerHTML = "";
@@ -661,7 +1274,11 @@ function renderPreviewContent(entry, data, target = previewBody) {
   if (renderMediaPreview(entry, data, target)) return;
 
   if (data.type === "text") {
-    renderTextPreview(data, target);
+    if (isMarkdownPreview(data)) {
+      renderMarkdownPreview(data, target);
+    } else {
+      renderTextPreview(data, target);
+    }
   } else {
     renderBinaryPreview(data, target);
   }
@@ -1269,7 +1886,7 @@ cancelEditButton.addEventListener("click", () => {
   if (changed && !window.confirm("Discard unsaved changes?")) return;
   state.editMode = false;
   updateSelectedMeta(state.previewData);
-  renderTextPreview(state.previewData);
+  renderPreviewContent(state.selectedEntry, state.previewData);
   updateActionState();
 });
 
@@ -1294,7 +1911,7 @@ saveButton.addEventListener("click", async () => {
     updateSelectedEntryFromPreview(state.previewData);
     state.editMode = false;
     updateSelectedMeta(state.previewData);
-    renderTextPreview(state.previewData);
+    renderPreviewContent(state.selectedEntry, state.previewData);
     renderRows();
     listStatus.textContent = `Saved ${state.previewData.name}`;
   } catch (error) {

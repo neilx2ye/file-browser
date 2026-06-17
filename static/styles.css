@@ -904,6 +904,190 @@ input:focus {
   line-height: 1.55;
 }
 
+.markdown-preview {
+  min-height: 100%;
+  padding: 28px min(5vw, 52px);
+  background: var(--canvas);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  font-size: 15px;
+  line-height: 1.68;
+}
+
+.markdown-preview > :first-child {
+  margin-top: 0;
+}
+
+.markdown-preview > :last-child,
+.markdown-preview li > :last-child {
+  margin-bottom: 0;
+}
+
+.markdown-preview h1,
+.markdown-preview h2,
+.markdown-preview h3,
+.markdown-preview h4,
+.markdown-preview h5,
+.markdown-preview h6 {
+  margin: 1.35em 0 0.55em;
+  color: var(--ink-deep);
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.markdown-preview h1 {
+  padding-bottom: 0.35em;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 30px;
+}
+
+.markdown-preview h2 {
+  padding-bottom: 0.25em;
+  border-bottom: 1px solid var(--hairline-soft);
+  font-size: 24px;
+}
+
+.markdown-preview h3 {
+  font-size: 19px;
+}
+
+.markdown-preview h4,
+.markdown-preview h5,
+.markdown-preview h6 {
+  font-size: 16px;
+}
+
+.markdown-preview p,
+.markdown-preview ul,
+.markdown-preview ol,
+.markdown-preview blockquote,
+.markdown-preview pre,
+.markdown-preview .markdown-table-wrap {
+  margin: 0 0 1em;
+}
+
+.markdown-preview ul,
+.markdown-preview ol {
+  padding-left: 1.5em;
+}
+
+.markdown-preview li {
+  margin: 0.25em 0;
+  padding-left: 0.1em;
+}
+
+.markdown-preview li > p {
+  margin: 0.25em 0;
+}
+
+.markdown-preview a {
+  color: var(--link-blue);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+}
+
+.markdown-preview a:hover {
+  color: var(--link-blue-pressed);
+}
+
+.markdown-preview code {
+  border: 1px solid var(--hairline-soft);
+  border-radius: 5px;
+  background: #f0eeec;
+  color: var(--brand-purple-800);
+  padding: 0.1em 0.35em;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.9em;
+}
+
+.markdown-preview pre {
+  overflow: auto;
+  border: 1px solid rgba(10, 21, 48, 0.22);
+  border-radius: 8px;
+  background: var(--brand-navy-deep);
+  color: #f6f5f4;
+  padding: 14px 16px;
+  box-shadow: var(--shadow-1);
+}
+
+.markdown-preview pre code {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  padding: 0;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.markdown-preview blockquote {
+  border-left: 4px solid var(--brand-teal);
+  background: var(--surface-soft);
+  color: var(--charcoal);
+  padding: 10px 14px;
+}
+
+.markdown-preview hr {
+  height: 1px;
+  border: 0;
+  background: var(--hairline);
+  margin: 1.5em 0;
+}
+
+.markdown-preview img {
+  max-width: 100%;
+  height: auto;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: var(--surface-soft);
+}
+
+.markdown-table-wrap {
+  overflow: auto;
+}
+
+.markdown-preview table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--canvas);
+  font-size: 14px;
+}
+
+.markdown-preview th,
+.markdown-preview td {
+  border: 1px solid var(--hairline);
+  padding: 8px 10px;
+  vertical-align: top;
+}
+
+.markdown-preview th {
+  background: var(--surface-soft);
+  color: var(--ink-deep);
+  font-weight: 700;
+}
+
+.markdown-task {
+  list-style: none;
+}
+
+.markdown-task label {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.markdown-task input {
+  margin-top: 0.35em;
+}
+
+.markdown-truncated-note {
+  border-top: 1px solid var(--hairline);
+  padding-top: 1em;
+  color: var(--steel);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 13px;
+}
+
 .editor-textarea {
   width: 100%;
   height: 100%;
@@ -1085,6 +1269,11 @@ input:focus {
   min-height: 100%;
 }
 
+.floating-window .markdown-preview {
+  padding: 20px;
+  font-size: 14px;
+}
+
 .preview-pane:fullscreen {
   width: 100vw;
   height: 100vh;
@@ -1256,6 +1445,19 @@ body.has-preview-fullscreen {
 
   .meta-grid div:nth-last-child(-n + 2) {
     border-bottom: 1px solid var(--hairline-soft);
+  }
+
+  .markdown-preview {
+    padding: 18px;
+    font-size: 14px;
+  }
+
+  .markdown-preview h1 {
+    font-size: 24px;
+  }
+
+  .markdown-preview h2 {
+    font-size: 20px;
   }
 
   .meta-grid div:last-child {

@@ -29,6 +29,10 @@ COPY_CHUNK = 1024 * 512
 FORM_FIELD_LIMIT = 64 * 1024
 MULTIPART_HEADER_LIMIT = 64 * 1024
 DELETE_CONFIRMATION = "yes"
+MARKDOWN_MIME = "text/markdown"
+
+for extension in (".md", ".markdown", ".mdown", ".mkd", ".mkdn"):
+    mimetypes.add_type(MARKDOWN_MIME, extension)
 
 
 class UploadedFile:

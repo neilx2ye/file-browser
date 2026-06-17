@@ -13,7 +13,7 @@ folders in the current directory, plus rename or move files and folders.
 - Browse directories from the web UI
 - Filter directory entries
 - View disk usage for the current filesystem
-- Preview text, image, audio, video, and PDF files
+- Preview text, Markdown, image, audio, video, and PDF files
 - Open previews in draggable floating windows for side-by-side viewing
 - Download or open raw files
 - Upload one or more files, or a whole folder, into the current directory with
