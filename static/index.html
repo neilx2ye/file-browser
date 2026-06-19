@@ -8,21 +8,6 @@
   </head>
   <body>
     <main class="shell">
-      <header class="topbar">
-        <div class="brand">
-          <span class="brand-mark">FB</span>
-          <span>File Browser</span>
-        </div>
-        <form id="pathForm" class="path-form">
-          <label class="sr-only" for="pathInput">Path</label>
-          <input id="pathInput" autocomplete="off" spellcheck="false" />
-          <button class="button-primary" type="submit">Open</button>
-        </form>
-        <button id="refreshButton" class="button-secondary" type="button">Refresh</button>
-      </header>
-
-      <nav id="breadcrumbs" class="breadcrumbs" aria-label="Breadcrumb"></nav>
-
       <section class="workspace">
         <aside class="browser-pane">
           <div class="pane-toolbar">
@@ -95,6 +80,16 @@
           </div>
         </aside>
 
+        <div
+          id="paneResizer"
+          class="pane-resizer"
+          role="separator"
+          aria-label="Resize browser and preview panes"
+          aria-orientation="vertical"
+          tabindex="0"
+          title="Drag to resize"
+        ></div>
+
         <section class="preview-pane">
           <div class="preview-head">
             <div class="selected-file">
@@ -102,16 +97,31 @@
               <div id="selectedMeta" class="selected-meta"></div>
             </div>
             <div class="preview-actions">
-              <button id="fullscreenButton" class="button-secondary" type="button">Fullscreen</button>
-              <button id="floatButton" class="button-secondary" type="button" disabled>Float</button>
-              <button id="editButton" class="button-secondary" type="button" disabled>Edit</button>
-              <button id="renameButton" class="button-secondary" type="button" disabled>Rename</button>
-              <button id="moveButton" class="button-secondary" type="button" disabled>Move</button>
-              <button id="saveButton" class="button-primary" type="button" hidden>Save</button>
-              <button id="cancelEditButton" class="button-secondary" type="button" hidden>Cancel</button>
-              <button id="deleteButton" class="button-danger" type="button" disabled>Delete</button>
-              <a id="rawLink" class="button-like button-secondary" target="_blank" rel="noreferrer">Raw</a>
-              <a id="downloadLink" class="button-like button-primary">Download</a>
+              <button
+                id="actionsMenuButton"
+                class="button-secondary action-menu-button"
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded="false"
+                aria-label="Preview actions"
+                title="Preview actions"
+              >
+                ...
+              </button>
+              <div id="previewActionMenu" class="action-menu" role="menu" hidden>
+                <button id="fullscreenButton" class="menu-item" type="button" role="menuitem">Fullscreen</button>
+                <button id="floatButton" class="menu-item" type="button" role="menuitem" disabled>Float</button>
+                <button id="editButton" class="menu-item" type="button" role="menuitem" disabled>Edit</button>
+                <button id="saveButton" class="menu-item menu-item-primary" type="button" role="menuitem" hidden>Save</button>
+                <button id="cancelEditButton" class="menu-item" type="button" role="menuitem" hidden>Cancel</button>
+                <div class="menu-separator" role="separator"></div>
+                <button id="renameButton" class="menu-item" type="button" role="menuitem" disabled>Rename</button>
+                <button id="moveButton" class="menu-item" type="button" role="menuitem" disabled>Move</button>
+                <a id="rawLink" class="menu-item" target="_blank" rel="noreferrer" role="menuitem">Raw</a>
+                <a id="downloadLink" class="menu-item menu-item-primary" role="menuitem">Download</a>
+                <div class="menu-separator" role="separator"></div>
+                <button id="deleteButton" class="menu-item menu-item-danger" type="button" role="menuitem" disabled>Delete</button>
+              </div>
             </div>
           </div>
           <div id="previewBody" class="preview-body"></div>

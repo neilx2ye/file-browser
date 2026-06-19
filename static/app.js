@@ -37,7 +37,12 @@ const selectedMeta = document.getElementById("selectedMeta");
 const previewBody = document.getElementById("previewBody");
 const rawLink = document.getElementById("rawLink");
 const downloadLink = document.getElementById("downloadLink");
+const workspace = document.querySelector(".workspace");
+const browserPane = document.querySelector(".browser-pane");
 const previewPane = document.querySelector(".preview-pane");
+const paneResizer = document.getElementById("paneResizer");
+const actionsMenuButton = document.getElementById("actionsMenuButton");
+const previewActionMenu = document.getElementById("previewActionMenu");
 const fullscreenButton = document.getElementById("fullscreenButton");
 const floatButton = document.getElementById("floatButton");
 const editButton = document.getElementById("editButton");
@@ -48,11 +53,18 @@ const cancelEditButton = document.getElementById("cancelEditButton");
 const deleteButton = document.getElementById("deleteButton");
 const floatingLayer = document.getElementById("floatingLayer");
 const SESSION_PATH_KEY = "fileBrowser.currentPath";
+const BROWSER_PANE_WIDTH_KEY = "fileBrowser.browserPaneWidth";
 const DELETE_CONFIRMATION = "yes";
+const MIN_BROWSER_PANE_WIDTH = 320;
+const MIN_PREVIEW_PANE_WIDTH = 320;
+const PANE_RESIZER_STEP = 24;
 const MARKDOWN_EXTENSIONS = new Set(["md", "markdown", "mdown", "mkd", "mkdn"]);
 const MARKDOWN_LINK_SCHEMES = new Set(["http:", "https:", "mailto:", "tel:"]);
 const MARKDOWN_IMAGE_SCHEMES = new Set(["http:", "https:"]);
 let markdownHeadingIds = null;
+let preferredBrowserPaneWidth = null;
+let activeBrowserPaneWidth = null;
+let paneResizeDrag = null;
 
 function apiUrl(route, path) {
   const params = new URLSearchParams({ path });
@@ -245,6 +257,74 @@ function updateActionState() {
     isPreviewFullscreen() ? "Exit fullscreen" : "Fullscreen"
   );
   fullscreenButton.title = fullscreenButton.getAttribute("aria-label");
+}
+
+function isActionMenuOpen() {
+  return !previewActionMenu.hidden;
+}
+
+function actionMenuItems() {
+  return Array.from(previewActionMenu.querySelectorAll(".menu-item")).filter(
+    (item) => !item.hidden
+  );
+}
+
+function isActionMenuItemEnabled(item) {
+  return (
+    item &&
+    !item.hidden &&
+    !item.disabled &&
+    item.getAttribute("aria-disabled") !== "true" &&
+    (item.tagName !== "A" || Boolean(item.href))
+  );
+}
+
+function enabledActionMenuItems() {
+  return actionMenuItems().filter(isActionMenuItemEnabled);
+}
+
+function positionActionMenu(x, y, alignRight = false) {
+  const margin = 8;
+  const menuRect = previewActionMenu.getBoundingClientRect();
+  const viewportWidth = document.documentElement.clientWidth || window.innerWidth;
+  const viewportHeight = document.documentElement.clientHeight || window.innerHeight;
+  const preferredLeft = alignRight ? x - menuRect.width : x;
+  const maxLeft = Math.max(margin, viewportWidth - menuRect.width - margin);
+  const maxTop = Math.max(margin, viewportHeight - menuRect.height - margin);
+  const left = clamp(preferredLeft, margin, maxLeft);
+  const top = clamp(y, margin, maxTop);
+
+  previewActionMenu.style.left = `${left}px`;
+  previewActionMenu.style.top = `${top}px`;
+}
+
+function openActionMenu(x, y, options = {}) {
+  updateActionState();
+  previewActionMenu.hidden = false;
+  previewActionMenu.style.visibility = "hidden";
+  actionsMenuButton.setAttribute("aria-expanded", "true");
+  positionActionMenu(x, y, options.alignRight);
+  previewActionMenu.style.visibility = "";
+
+  const [firstItem] = enabledActionMenuItems();
+  firstItem?.focus();
+}
+
+function openActionMenuFromButton() {
+  const rect = actionsMenuButton.getBoundingClientRect();
+  openActionMenu(rect.right, rect.bottom + 6, { alignRight: true });
+}
+
+function closeActionMenu() {
+  if (!isActionMenuOpen()) return;
+  previewActionMenu.hidden = true;
+  actionsMenuButton.setAttribute("aria-expanded", "false");
+}
+
+function shouldUseNativeContextMenu(target) {
+  return Boolean(
+    target?.closest?.("#previewActionMenu, input, textarea, select, option")
+  );
 }
 
 function updateSelectedEntryFromPreview(data) {
@@ -1113,6 +1193,7 @@ function confirmDiscardEdit() {
 }
 
 function renderBreadcrumbs() {
+  if (!breadcrumbs) return;
   breadcrumbs.innerHTML = "";
   const rootButton = document.createElement("button");
   rootButton.className = "crumb";
@@ -1287,6 +1368,169 @@ function renderPreviewContent(entry, data, target = previewBody) {
 function clamp(value, min, max) {
   if (max < min) return min;
   return Math.min(Math.max(value, min), max);
+}
+
+function isWidePaneLayout() {
+  return window.matchMedia("(min-width: 1024px)").matches;
+}
+
+function readStoredBrowserPaneWidth() {
+  try {
+    const value = Number(localStorage.getItem(BROWSER_PANE_WIDTH_KEY));
+    return Number.isFinite(value) && value > 0 ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function storeBrowserPaneWidth(width) {
+  try {
+    localStorage.setItem(BROWSER_PANE_WIDTH_KEY, String(Math.round(width)));
+  } catch {
+    // Ignore storage failures; resizing should still work for this page load.
+  }
+}
+
+function paneResizeMetrics() {
+  const rect = workspace.getBoundingClientRect();
+  const styles = getComputedStyle(workspace);
+  const paddingLeft = parseFloat(styles.paddingLeft) || 0;
+  const paddingRight = parseFloat(styles.paddingRight) || 0;
+  const resizerWidth = paneResizer.getBoundingClientRect().width || 0;
+  const contentWidth = Math.max(0, rect.width - paddingLeft - paddingRight);
+  const availableForPanes = Math.max(0, contentWidth - resizerWidth);
+  const maxLeft = Math.max(0, availableForPanes - MIN_PREVIEW_PANE_WIDTH);
+  const minLeft = Math.min(MIN_BROWSER_PANE_WIDTH, maxLeft);
+
+  return {
+    contentLeft: rect.left + paddingLeft,
+    minLeft,
+    maxLeft,
+  };
+}
+
+function updatePaneResizerValue(width, metrics = paneResizeMetrics()) {
+  if (!paneResizer) return;
+  const roundedWidth = Math.round(width);
+  paneResizer.setAttribute("aria-valuemin", String(Math.round(metrics.minLeft)));
+  paneResizer.setAttribute("aria-valuemax", String(Math.round(metrics.maxLeft)));
+  paneResizer.setAttribute("aria-valuenow", String(roundedWidth));
+  paneResizer.setAttribute("aria-valuetext", `${roundedWidth}px`);
+}
+
+function updatePaneResizerValueFromLayout() {
+  if (!browserPane || !paneResizer || !workspace || !isWidePaneLayout()) return;
+  updatePaneResizerValue(browserPane.getBoundingClientRect().width);
+}
+
+function applyBrowserPaneWidth(width) {
+  if (!workspace || !paneResizer || !isWidePaneLayout()) return null;
+  const metrics = paneResizeMetrics();
+  const clampedWidth = clamp(width, metrics.minLeft, metrics.maxLeft);
+  workspace.style.setProperty("--browser-pane-width", `${Math.round(clampedWidth)}px`);
+  activeBrowserPaneWidth = clampedWidth;
+  updatePaneResizerValue(clampedWidth, metrics);
+  return clampedWidth;
+}
+
+function rememberBrowserPaneWidth(width) {
+  if (!Number.isFinite(width)) return;
+  preferredBrowserPaneWidth = width;
+  storeBrowserPaneWidth(width);
+}
+
+function restoreBrowserPaneWidth() {
+  if (!workspace || !paneResizer || !browserPane) return;
+  const storedWidth = readStoredBrowserPaneWidth();
+  if (storedWidth) {
+    preferredBrowserPaneWidth = storedWidth;
+    applyBrowserPaneWidth(storedWidth);
+  } else {
+    updatePaneResizerValueFromLayout();
+  }
+}
+
+function syncBrowserPaneWidthAfterResize() {
+  if (!workspace || !paneResizer || !browserPane || !isWidePaneLayout()) return;
+  if (preferredBrowserPaneWidth !== null) {
+    applyBrowserPaneWidth(preferredBrowserPaneWidth);
+  } else {
+    updatePaneResizerValueFromLayout();
+  }
+}
+
+function resizeBrowserPaneFromPointer(event) {
+  if (!paneResizeDrag) return null;
+  const metrics = paneResizeMetrics();
+  return applyBrowserPaneWidth(
+    event.clientX - metrics.contentLeft - paneResizeDrag.offsetX
+  );
+}
+
+function setupPaneResizer() {
+  if (!workspace || !browserPane || !paneResizer) return;
+
+  paneResizer.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || !isWidePaneLayout()) return;
+    paneResizeDrag = {
+      pointerId: event.pointerId,
+      offsetX: event.clientX - paneResizer.getBoundingClientRect().left,
+    };
+    paneResizer.setPointerCapture(event.pointerId);
+    document.body.classList.add("is-resizing-panes");
+    closeActionMenu();
+    resizeBrowserPaneFromPointer(event);
+    event.preventDefault();
+  });
+
+  paneResizer.addEventListener("pointermove", (event) => {
+    if (!paneResizeDrag || event.pointerId !== paneResizeDrag.pointerId) return;
+    resizeBrowserPaneFromPointer(event);
+    event.preventDefault();
+  });
+
+  const stopPaneResize = (event) => {
+    if (!paneResizeDrag || event.pointerId !== paneResizeDrag.pointerId) return;
+    const width =
+      event.type === "pointerup"
+        ? resizeBrowserPaneFromPointer(event) ?? activeBrowserPaneWidth
+        : activeBrowserPaneWidth;
+    paneResizeDrag = null;
+    document.body.classList.remove("is-resizing-panes");
+    if (paneResizer.hasPointerCapture(event.pointerId)) {
+      paneResizer.releasePointerCapture(event.pointerId);
+    }
+    rememberBrowserPaneWidth(width);
+  };
+
+  paneResizer.addEventListener("pointerup", stopPaneResize);
+  paneResizer.addEventListener("pointercancel", stopPaneResize);
+
+  paneResizer.addEventListener("keydown", (event) => {
+    if (!isWidePaneLayout()) return;
+    const metrics = paneResizeMetrics();
+    const currentWidth = activeBrowserPaneWidth ?? browserPane.getBoundingClientRect().width;
+    const step = event.shiftKey ? PANE_RESIZER_STEP * 4 : PANE_RESIZER_STEP;
+    let nextWidth = null;
+
+    if (event.key === "ArrowLeft") {
+      nextWidth = currentWidth - step;
+    } else if (event.key === "ArrowRight") {
+      nextWidth = currentWidth + step;
+    } else if (event.key === "Home") {
+      nextWidth = metrics.minLeft;
+    } else if (event.key === "End") {
+      nextWidth = metrics.maxLeft;
+    } else {
+      return;
+    }
+
+    const width = applyBrowserPaneWidth(nextWidth);
+    rememberBrowserPaneWidth(width);
+    event.preventDefault();
+  });
+
+  restoreBrowserPaneWidth();
 }
 
 function floatingPreviewMeta(data) {
@@ -1544,7 +1788,7 @@ function renderDirectory(data) {
   state.selectedEntry = null;
   state.previewData = null;
   state.editMode = false;
-  pathInput.value = state.cwd;
+  if (pathInput) pathInput.value = state.cwd;
   selectedName.textContent = state.cwd;
   selectedMeta.textContent = "";
   setLinks(state.cwd, false);
@@ -1801,12 +2045,12 @@ async function uploadFiles(fileList, overwrite = false) {
   }
 }
 
-pathForm.addEventListener("submit", (event) => {
+pathForm?.addEventListener("submit", (event) => {
   event.preventDefault();
-  loadDirectory(pathInput.value.trim() || "/");
+  loadDirectory(pathInput?.value.trim() || "/");
 });
 
-refreshButton.addEventListener("click", () => loadDirectory(state.cwd));
+refreshButton?.addEventListener("click", () => loadDirectory(state.cwd));
 
 upButton.addEventListener("click", () => {
   if (state.parent) loadDirectory(state.parent);
@@ -1838,12 +2082,85 @@ newFileButton.addEventListener("click", createFile);
 
 filterInput.addEventListener("input", renderRows);
 
+actionsMenuButton.addEventListener("click", (event) => {
+  event.stopPropagation();
+  if (isActionMenuOpen()) {
+    closeActionMenu();
+  } else {
+    openActionMenuFromButton();
+  }
+});
+
+previewPane.addEventListener("contextmenu", (event) => {
+  if (event.shiftKey || shouldUseNativeContextMenu(event.target)) return;
+  event.preventDefault();
+  openActionMenu(event.clientX, event.clientY);
+});
+
+previewActionMenu.addEventListener(
+  "click",
+  (event) => {
+    const item = event.target.closest(".menu-item");
+    if (isActionMenuItemEnabled(item)) closeActionMenu();
+  },
+  true
+);
+
+previewActionMenu.addEventListener("click", (event) => {
+  event.stopPropagation();
+});
+
+previewActionMenu.addEventListener("keydown", (event) => {
+  const items = enabledActionMenuItems();
+  if (!items.length) return;
+
+  const currentIndex = items.indexOf(document.activeElement);
+  let nextIndex = currentIndex;
+
+  if (event.key === "ArrowDown") {
+    nextIndex = currentIndex < 0 ? 0 : (currentIndex + 1) % items.length;
+  } else if (event.key === "ArrowUp") {
+    nextIndex =
+      currentIndex < 0
+        ? items.length - 1
+        : (currentIndex - 1 + items.length) % items.length;
+  } else if (event.key === "Home") {
+    nextIndex = 0;
+  } else if (event.key === "End") {
+    nextIndex = items.length - 1;
+  } else if (event.key === "Escape") {
+    closeActionMenu();
+    actionsMenuButton.focus();
+    event.preventDefault();
+    event.stopPropagation();
+    return;
+  } else {
+    return;
+  }
+
+  items[nextIndex]?.focus();
+  event.preventDefault();
+});
+
+document.addEventListener("click", closeActionMenu);
+
+window.addEventListener("resize", () => {
+  closeActionMenu();
+  syncBrowserPaneWidthAfterResize();
+});
+
+window.addEventListener("scroll", closeActionMenu, true);
+
 rawLink.addEventListener("click", (event) => {
-  if (!rawLink.href) event.preventDefault();
+  if (!isActionMenuItemEnabled(rawLink)) {
+    event.preventDefault();
+  }
 });
 
 downloadLink.addEventListener("click", (event) => {
-  if (!downloadLink.href) event.preventDefault();
+  if (!isActionMenuItemEnabled(downloadLink)) {
+    event.preventDefault();
+  }
 });
 
 floatButton.addEventListener("click", () => {
@@ -1950,7 +2267,14 @@ deleteButton.addEventListener("click", async () => {
 });
 
 document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && state.fullscreenFallback) {
+  if (event.key !== "Escape") return;
+  if (isActionMenuOpen()) {
+    closeActionMenu();
+    actionsMenuButton.focus();
+    event.preventDefault();
+    return;
+  }
+  if (state.fullscreenFallback) {
     state.fullscreenFallback = false;
     previewPane.classList.remove("preview-fullscreen");
     document.body.classList.remove("has-preview-fullscreen");
@@ -1958,5 +2282,6 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
+setupPaneResizer();
 updateActionState();
 loadDirectory(savedPath(), { fallbackToRoot: true });

@@ -156,6 +156,10 @@ def iso_mtime(timestamp):
     return datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
 
 
+def json_mtime_ns(stat_result):
+    return str(stat_result.st_mtime_ns)
+
+
 def entry_kind(lstat_result):
     mode = lstat_result.st_mode
     if stat.S_ISDIR(mode):
@@ -306,7 +310,7 @@ def response_entry(path):
         "navigable": navigable,
         "size": path_lstat.st_size,
         "mtime": iso_mtime(path_lstat.st_mtime),
-        "mtimeNs": path_lstat.st_mtime_ns,
+        "mtimeNs": json_mtime_ns(path_lstat),
         "mode": human_mode(path_lstat.st_mode),
         "uid": path_lstat.st_uid,
         "gid": path_lstat.st_gid,
@@ -439,7 +443,7 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
                                 "navigable": navigable,
                                 "size": item_lstat.st_size,
                                 "mtime": iso_mtime(item_lstat.st_mtime),
-                                "mtimeNs": item_lstat.st_mtime_ns,
+                                "mtimeNs": json_mtime_ns(item_lstat),
                                 "mode": human_mode(item_lstat.st_mode),
                                 "uid": item_lstat.st_uid,
                                 "gid": item_lstat.st_gid,
@@ -516,7 +520,7 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
             "name": os.path.basename(target),
             "size": file_stat.st_size,
             "mtime": iso_mtime(file_stat.st_mtime),
-            "mtimeNs": file_stat.st_mtime_ns,
+            "mtimeNs": json_mtime_ns(file_stat),
             "mode": human_mode(file_stat.st_mode),
             "uid": file_stat.st_uid,
             "gid": file_stat.st_gid,
@@ -628,7 +632,7 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
                 "name": os.path.basename(target),
                 "size": updated.st_size,
                 "mtime": iso_mtime(updated.st_mtime),
-                "mtimeNs": updated.st_mtime_ns,
+                "mtimeNs": json_mtime_ns(updated),
                 "mode": human_mode(updated.st_mode),
                 "uid": updated.st_uid,
                 "gid": updated.st_gid,
