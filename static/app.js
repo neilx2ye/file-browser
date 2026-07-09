@@ -4,12 +4,16 @@ const state = {
   entries: [],
   selectedPath: null,
   selectedEntry: null,
+  selectedPaths: new Set(),
+  visibleEntries: [],
+  selectionAnchorPath: null,
   previewData: null,
   editMode: false,
   fullscreenFallback: false,
   floatingWindows: new Map(),
   nextFloatingId: 1,
   floatingZIndex: 1200,
+  previewRequestId: 0,
 };
 
 const pathInput = document.getElementById("pathInput");
@@ -65,6 +69,11 @@ let markdownHeadingIds = null;
 let preferredBrowserPaneWidth = null;
 let activeBrowserPaneWidth = null;
 let paneResizeDrag = null;
+let rowSelectionDrag = null;
+let rowOpenCandidate = null;
+
+const ROW_OPEN_DOUBLE_CLICK_MS = 450;
+const ROW_OPEN_DOUBLE_CLICK_DISTANCE = 8;
 
 function apiUrl(route, path) {
   const params = new URLSearchParams({ path });
@@ -210,6 +219,7 @@ function isPreviewFullscreen() {
 
 function canEditSelected() {
   return (
+    hasSingleSelectedEntry() &&
     state.previewData?.type === "text" &&
     !state.previewData?.truncated &&
     state.previewData?.editable !== false
@@ -218,7 +228,7 @@ function canEditSelected() {
 
 function canFloatSelected() {
   return (
-    state.selectedEntry &&
+    hasSingleSelectedEntry() &&
     ["file", "symlink"].includes(state.selectedEntry.kind) &&
     state.previewData
   );
@@ -226,19 +236,139 @@ function canFloatSelected() {
 
 function canManageSelected() {
   return (
-    state.selectedEntry &&
+    hasSingleSelectedEntry() &&
     ["directory", "file", "symlink"].includes(state.selectedEntry.kind)
   );
 }
 
 function canDeleteSelected() {
-  return canManageSelected();
+  const entries = selectedEntries();
+  return (
+    entries.length > 0 &&
+    entries.every((entry) => ["directory", "file", "symlink"].includes(entry.kind))
+  );
+}
+
+function selectedEntries() {
+  return state.entries.filter((entry) => state.selectedPaths.has(entry.path));
+}
+
+function selectedEntryCount() {
+  return state.selectedPaths.size;
+}
+
+function hasSingleSelectedEntry() {
+  return (
+    selectedEntryCount() === 1 &&
+    Boolean(state.selectedEntry) &&
+    state.selectedPaths.has(state.selectedEntry.path)
+  );
+}
+
+function isEntrySelected(path) {
+  return state.selectedPaths.has(path);
+}
+
+function invalidatePreviewRequest() {
+  state.previewRequestId += 1;
+  return state.previewRequestId;
+}
+
+function setSelection(paths, focusPath = null, anchorPath = focusPath) {
+  const uniquePaths = Array.from(new Set(paths)).filter(Boolean);
+  state.selectedPaths = new Set(uniquePaths);
+
+  const resolvedFocusPath =
+    focusPath && state.selectedPaths.has(focusPath)
+      ? focusPath
+      : uniquePaths[uniquePaths.length - 1] || null;
+
+  state.selectedPath = resolvedFocusPath;
+  state.selectedEntry = resolvedFocusPath
+    ? state.entries.find((entry) => entry.path === resolvedFocusPath) || null
+    : null;
+  state.selectionAnchorPath =
+    anchorPath && state.selectedPaths.has(anchorPath)
+      ? anchorPath
+      : resolvedFocusPath;
+}
+
+function isSameSelection(paths, focusPath = null) {
+  const uniquePaths = Array.from(new Set(paths)).filter(Boolean);
+  if (uniquePaths.length !== state.selectedPaths.size) return false;
+  for (const path of uniquePaths) {
+    if (!state.selectedPaths.has(path)) return false;
+  }
+
+  const resolvedFocusPath =
+    focusPath && uniquePaths.includes(focusPath)
+      ? focusPath
+      : uniquePaths[uniquePaths.length - 1] || null;
+  return resolvedFocusPath === (state.selectedPath || null);
+}
+
+function canApplySelection(paths, focusPath = null) {
+  if (!state.editMode) return true;
+  if (isSameSelection(paths, focusPath)) return true;
+  return confirmDiscardEdit();
 }
 
 function deleteTargetLabel(entry) {
   if (entry.kind === "directory") return "folder and all of its contents";
   if (entry.kind === "symlink") return "symlink";
   return "file";
+}
+
+function selectedEntriesSummary(entries = selectedEntries()) {
+  const counts = {
+    directory: 0,
+    file: 0,
+    symlink: 0,
+    other: 0,
+  };
+  let totalSize = 0;
+  let totalSizeEntries = 0;
+
+  for (const entry of entries) {
+    if (entry.kind === "directory") {
+      counts.directory += 1;
+      continue;
+    }
+    if (entry.kind === "file") {
+      counts.file += 1;
+    } else if (entry.kind === "symlink") {
+      counts.symlink += 1;
+    } else {
+      counts.other += 1;
+    }
+
+    if (Number.isFinite(entry.size)) {
+      totalSize += entry.size;
+      totalSizeEntries += 1;
+    }
+  }
+
+  const parts = [];
+  if (counts.file) parts.push(describeCount(counts.file, "file"));
+  if (counts.directory) parts.push(describeCount(counts.directory, "folder"));
+  if (counts.symlink) parts.push(describeCount(counts.symlink, "symlink"));
+  if (counts.other) parts.push(describeCount(counts.other, "special file"));
+  if (totalSizeEntries) parts.push(`${formatSize(totalSize, "file")} total`);
+  return parts.join(" | ");
+}
+
+function deleteConfirmationMessage(entries) {
+  if (entries.length === 1) {
+    const [entry] = entries;
+    return `Type "${DELETE_CONFIRMATION}" to delete this ${deleteTargetLabel(entry)}: ${entry.name}.`;
+  }
+
+  const shown = entries
+    .slice(0, 4)
+    .map((entry) => entry.name)
+    .join(", ");
+  const more = entries.length > 4 ? ` and ${entries.length - 4} more` : "";
+  return `Type "${DELETE_CONFIRMATION}" to delete ${describeCount(entries.length, "item")}: ${shown}${more}.`;
 }
 
 function updateActionState() {
@@ -509,17 +639,30 @@ function createFileIcon(entry) {
 }
 
 function setLinks(path, enabled) {
-  if (enabled) {
+  const options =
+    typeof enabled === "object"
+      ? enabled
+      : { raw: Boolean(enabled), download: Boolean(enabled) };
+  const rawEnabled = Boolean(options.raw);
+  const downloadEnabled = Boolean(options.download);
+
+  if (rawEnabled) {
     rawLink.href = apiUrl("/api/raw", path);
-    downloadLink.href = apiUrl("/api/download", path);
     rawLink.removeAttribute("aria-disabled");
-    downloadLink.removeAttribute("aria-disabled");
   } else {
     rawLink.removeAttribute("href");
-    downloadLink.removeAttribute("href");
     rawLink.setAttribute("aria-disabled", "true");
+  }
+
+  if (downloadEnabled) {
+    downloadLink.href = apiUrl("/api/download", path);
+    downloadLink.removeAttribute("aria-disabled");
+  } else {
+    downloadLink.removeAttribute("href");
     downloadLink.setAttribute("aria-disabled", "true");
   }
+
+  downloadLink.textContent = options.downloadLabel || "Download";
 }
 
 function renderPreviewMessage(target, message, className = "empty-state") {
@@ -1192,6 +1335,243 @@ function confirmDiscardEdit() {
   return !hasUnsavedEdit() || window.confirm("Discard unsaved changes?");
 }
 
+function showNoSelection() {
+  invalidatePreviewRequest();
+  setSelection([]);
+  state.previewData = null;
+  state.editMode = false;
+  selectedName.textContent = state.cwd;
+  selectedMeta.textContent = "";
+  setLinks(state.cwd, false);
+  setPreviewMessage("No file selected");
+  renderRows();
+}
+
+function visibleRangePaths(startPath, endPath) {
+  const startIndex = state.visibleEntries.findIndex((entry) => entry.path === startPath);
+  const endIndex = state.visibleEntries.findIndex((entry) => entry.path === endPath);
+  if (startIndex === -1 || endIndex === -1) return endPath ? [endPath] : [];
+
+  const [from, to] =
+    startIndex <= endIndex ? [startIndex, endIndex] : [endIndex, startIndex];
+  return state.visibleEntries.slice(from, to + 1).map((entry) => entry.path);
+}
+
+function mergeSelectionPaths(basePaths, rangePaths, mode) {
+  if (mode === "replace") return rangePaths;
+
+  const nextPaths = new Set(basePaths);
+  if (mode === "add") {
+    for (const path of rangePaths) nextPaths.add(path);
+  } else if (mode === "remove") {
+    for (const path of rangePaths) nextPaths.delete(path);
+  }
+  return Array.from(nextPaths);
+}
+
+function selectionFocusPath(paths, preferredPath = null) {
+  if (preferredPath && paths.includes(preferredPath)) return preferredPath;
+  return paths[paths.length - 1] || null;
+}
+
+function rowPointerTime() {
+  return window.performance?.now?.() ?? Date.now();
+}
+
+function isPlainPrimaryPointer(event) {
+  return (
+    event.button === 0 &&
+    !event.shiftKey &&
+    !event.ctrlKey &&
+    !event.metaKey &&
+    !event.altKey
+  );
+}
+
+function isRowOpenDoubleClick(event, entry) {
+  if (!entry.navigable || !isPlainPrimaryPointer(event)) return false;
+  if (event.detail >= 2) return true;
+
+  if (!rowOpenCandidate || rowOpenCandidate.path !== entry.path) return false;
+
+  const elapsed = rowPointerTime() - rowOpenCandidate.time;
+  const distance = Math.hypot(
+    event.clientX - rowOpenCandidate.clientX,
+    event.clientY - rowOpenCandidate.clientY
+  );
+  return (
+    elapsed <= ROW_OPEN_DOUBLE_CLICK_MS &&
+    distance <= ROW_OPEN_DOUBLE_CLICK_DISTANCE
+  );
+}
+
+function rememberRowOpenCandidate(event, entry) {
+  if (!entry.navigable || !isPlainPrimaryPointer(event)) {
+    rowOpenCandidate = null;
+    return;
+  }
+
+  rowOpenCandidate = {
+    path: entry.path,
+    time: rowPointerTime(),
+    clientX: event.clientX,
+    clientY: event.clientY,
+  };
+}
+
+function selectSpecialEntry(entry, anchorPath = entry.path) {
+  invalidatePreviewRequest();
+  setSelection([entry.path], entry.path, anchorPath);
+  state.previewData = null;
+  state.editMode = false;
+  selectedName.textContent = entry.name;
+  selectedMeta.textContent = `${entry.path} | ${entry.kind} | ${entry.mode}`;
+  setLinks(entry.path, false);
+  setPreviewMessage("Special file selected");
+  renderRows();
+}
+
+async function selectEntriesByPath(paths, options = {}) {
+  const uniquePaths = Array.from(new Set(paths)).filter(Boolean);
+  const focusPath = selectionFocusPath(uniquePaths, options.focusPath || null);
+  const anchorPath = options.anchorPath || focusPath;
+
+  if (!canApplySelection(uniquePaths, focusPath)) return false;
+
+  if (!uniquePaths.length) {
+    showNoSelection();
+    return true;
+  }
+
+  if (uniquePaths.length > 1) {
+    invalidatePreviewRequest();
+    setSelection(uniquePaths, focusPath, anchorPath);
+    state.previewData = null;
+    state.editMode = false;
+    const entries = selectedEntries();
+    selectedName.textContent = `${describeCount(entries.length, "item")} selected`;
+    selectedMeta.textContent = selectedEntriesSummary(entries);
+    setLinks(state.cwd, false);
+    setPreviewMessage(`${describeCount(entries.length, "item")} selected`);
+    renderRows();
+    return true;
+  }
+
+  const [path] = uniquePaths;
+  const entry = state.entries.find((candidate) => candidate.path === path);
+  if (!entry) return false;
+
+  const canReuseSelection =
+    !state.editMode &&
+    isSameSelection([path], path) &&
+    (entry.navigable ||
+      (entry.kind !== "file" && entry.kind !== "symlink") ||
+      state.previewData?.path === entry.path);
+
+  if (canReuseSelection) {
+    setSelection([path], path, anchorPath);
+    renderRows();
+    if (options.editAfterPreview && state.previewData?.type === "text" && canEditSelected()) {
+      renderTextEditor(state.previewData);
+    }
+    return true;
+  }
+
+  if (entry.navigable) {
+    previewDirectory(entry, anchorPath);
+    return true;
+  }
+
+  if (entry.kind === "file" || entry.kind === "symlink") {
+    const preview = await previewFile(entry, anchorPath);
+    if (options.editAfterPreview && preview?.type === "text" && canEditSelected()) {
+      renderTextEditor(preview);
+    }
+    return true;
+  }
+
+  selectSpecialEntry(entry, anchorPath);
+  return true;
+}
+
+function updateDragSelection(entry) {
+  if (!rowSelectionDrag) return;
+  const rangePaths = visibleRangePaths(rowSelectionDrag.anchorPath, entry.path);
+  const nextPaths = mergeSelectionPaths(
+    rowSelectionDrag.basePaths,
+    rangePaths,
+    rowSelectionDrag.mode
+  );
+  selectEntriesByPath(nextPaths, {
+    focusPath: selectionFocusPath(nextPaths, entry.path),
+    anchorPath: rowSelectionDrag.anchorPath,
+  });
+}
+
+function finishRowSelectionDrag(event) {
+  if (!rowSelectionDrag) return;
+  if (
+    event?.pointerId !== undefined &&
+    rowSelectionDrag.pointerId !== undefined &&
+    event.pointerId !== rowSelectionDrag.pointerId
+  ) {
+    return;
+  }
+  rowSelectionDrag = null;
+  document.body.classList.remove("is-selecting-rows");
+}
+
+function handleRowPointerDown(event, entry) {
+  if (event.button !== 0) return;
+
+  if (isRowOpenDoubleClick(event, entry)) {
+    event.preventDefault();
+    rowOpenCandidate = null;
+    finishRowSelectionDrag(event);
+    loadDirectory(entry.path);
+    return;
+  }
+
+  event.preventDefault();
+  event.currentTarget.focus();
+
+  const anchorPath =
+    event.shiftKey && (state.selectionAnchorPath || state.selectedPath)
+      ? state.selectionAnchorPath || state.selectedPath
+      : entry.path;
+
+  let mode = "replace";
+  let basePaths = [];
+  if (event.ctrlKey || event.metaKey) {
+    mode = isEntrySelected(entry.path) ? "remove" : "add";
+    basePaths = Array.from(state.selectedPaths);
+  } else if (event.shiftKey) {
+    basePaths = [];
+  }
+
+  rowSelectionDrag = {
+    pointerId: event.pointerId,
+    anchorPath,
+    basePaths,
+    mode,
+  };
+  document.body.classList.add("is-selecting-rows");
+  updateDragSelection(entry);
+  rememberRowOpenCandidate(event, entry);
+}
+
+function handleRowPointerEnter(event, entry) {
+  if (!rowSelectionDrag || !(event.buttons & 1)) return;
+  if (
+    event.pointerId !== undefined &&
+    rowSelectionDrag.pointerId !== undefined &&
+    event.pointerId !== rowSelectionDrag.pointerId
+  ) {
+    return;
+  }
+  updateDragSelection(entry);
+}
+
 function renderBreadcrumbs() {
   if (!breadcrumbs) return;
   breadcrumbs.innerHTML = "";
@@ -1227,11 +1607,12 @@ function renderRows() {
     ? state.entries.filter((entry) => entry.name.toLowerCase().includes(filter))
     : state.entries;
 
+  state.visibleEntries = rows;
   fileRows.innerHTML = "";
   for (const entry of rows) {
     const tr = document.createElement("tr");
     tr.className = "file-row";
-    if (entry.path === state.selectedPath) tr.classList.add("selected");
+    if (isEntrySelected(entry.path)) tr.classList.add("selected");
     tr.tabIndex = 0;
 
     const nameCell = document.createElement("td");
@@ -1258,12 +1639,16 @@ function renderRows() {
     modeCell.textContent = entry.mode;
 
     tr.append(nameCell, sizeCell, mtimeCell, modeCell);
-    tr.addEventListener("click", () => activateEntry(entry));
-    tr.addEventListener("dblclick", () => {
-      if (entry.navigable) loadDirectory(entry.path);
-    });
+    tr.addEventListener("pointerdown", (event) => handleRowPointerDown(event, entry));
+    tr.addEventListener("pointerenter", (event) => handleRowPointerEnter(event, entry));
     tr.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") activateEntry(entry);
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        selectEntriesByPath([entry.path], {
+          focusPath: entry.path,
+          anchorPath: entry.path,
+        });
+      }
     });
     fileRows.appendChild(tr);
   }
@@ -1701,9 +2086,9 @@ async function openFloatingPreview(entry = state.selectedEntry, previewData = st
   }
 }
 
-async function previewFile(entry) {
-  state.selectedPath = entry.path;
-  state.selectedEntry = entry;
+async function previewFile(entry, anchorPath = entry.path) {
+  const requestId = invalidatePreviewRequest();
+  setSelection([entry.path], entry.path, anchorPath);
   state.previewData = null;
   state.editMode = false;
   selectedName.textContent = entry.name;
@@ -1716,6 +2101,13 @@ async function previewFile(entry) {
     const response = await fetch(apiUrl("/api/preview", entry.path));
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || response.statusText);
+    if (
+      requestId !== state.previewRequestId ||
+      !hasSingleSelectedEntry() ||
+      state.selectedPath !== entry.path
+    ) {
+      return null;
+    }
 
     state.previewData = data;
     updateSelectedEntryFromPreview(data);
@@ -1724,6 +2116,9 @@ async function previewFile(entry) {
     updateActionState();
     return data;
   } catch (error) {
+    if (requestId !== state.previewRequestId || state.selectedPath !== entry.path) {
+      return null;
+    }
     state.previewData = null;
     state.editMode = false;
     setPreviewMessage(error.message, "error-state");
@@ -1731,36 +2126,24 @@ async function previewFile(entry) {
   }
 }
 
-function previewDirectory(entry) {
-  state.selectedPath = entry.path;
-  state.selectedEntry = entry;
+function previewDirectory(entry, anchorPath = entry.path) {
+  invalidatePreviewRequest();
+  setSelection([entry.path], entry.path, anchorPath);
   state.previewData = null;
   state.editMode = false;
   selectedName.textContent = entry.name;
   selectedMeta.textContent = `${entry.path} | ${entry.mode}`;
-  setLinks(entry.path, false);
+  setLinks(entry.path, { raw: false, download: true, downloadLabel: "Download ZIP" });
   setPreviewMessage("Directory selected");
   renderRows();
 }
 
-function activateEntry(entry) {
-  if (state.editMode && entry.path === state.selectedPath) return;
-  if (!confirmDiscardEdit()) return;
-  if (entry.navigable) {
-    previewDirectory(entry);
-  } else if (entry.kind === "file" || entry.kind === "symlink") {
-    previewFile(entry);
-  } else {
-    state.selectedPath = entry.path;
-    state.selectedEntry = entry;
-    state.previewData = null;
-    state.editMode = false;
-    selectedName.textContent = entry.name;
-    selectedMeta.textContent = `${entry.path} | ${entry.kind} | ${entry.mode}`;
-    setLinks(entry.path, false);
-    setPreviewMessage("Special file selected");
-    renderRows();
-  }
+function activateEntry(entry, options = {}) {
+  selectEntriesByPath([entry.path], {
+    focusPath: entry.path,
+    anchorPath: options.anchorPath || entry.path,
+    editAfterPreview: options.editAfterPreview || false,
+  });
 }
 
 async function updateDiskUsage(path) {
@@ -1784,8 +2167,8 @@ function renderDirectory(data) {
   saveCurrentPath(state.cwd);
   state.parent = data.parent;
   state.entries = data.entries;
-  state.selectedPath = null;
-  state.selectedEntry = null;
+  invalidatePreviewRequest();
+  setSelection([]);
   state.previewData = null;
   state.editMode = false;
   if (pathInput) pathInput.value = state.cwd;
@@ -1839,21 +2222,11 @@ function entryFromDirectoryData(data, path) {
 async function selectEntryPath(path, data, editAfterPreview = false) {
   const entry = entryFromDirectoryData(data, path);
   if (!entry) return;
-
-  if (entry.navigable) {
-    previewDirectory(entry);
-    return;
-  }
-
-  if (entry.kind === "file" || entry.kind === "symlink") {
-    const preview = await previewFile(entry);
-    if (editAfterPreview && preview?.type === "text" && canEditSelected()) {
-      renderTextEditor(preview);
-    }
-    return;
-  }
-
-  activateEntry(entry);
+  await selectEntriesByPath([entry.path], {
+    focusPath: entry.path,
+    anchorPath: entry.path,
+    editAfterPreview,
+  });
 }
 
 async function createFolder() {
@@ -2045,6 +2418,43 @@ async function uploadFiles(fileList, overwrite = false) {
   }
 }
 
+function shouldIgnoreGlobalKeydown(event) {
+  const target = event.target;
+  return Boolean(
+    target?.closest?.("input, textarea, select, option") || target?.isContentEditable
+  );
+}
+
+async function deleteSelectedEntries() {
+  if (!canDeleteSelected()) return;
+
+  const entries = selectedEntries();
+  const confirmation = window.prompt(deleteConfirmationMessage(entries));
+  if (confirmation === null) return;
+
+  const normalizedConfirmation = confirmation.trim().toLowerCase();
+  if (normalizedConfirmation !== DELETE_CONFIRMATION) {
+    listStatus.textContent = `Delete cancelled: type ${DELETE_CONFIRMATION} to confirm`;
+    return;
+  }
+
+  deleteButton.disabled = true;
+  try {
+    const result = await postJson("/api/delete", {
+      paths: entries.map((entry) => entry.path),
+      confirmDelete: normalizedConfirmation,
+    });
+    await loadDirectory(result.parent || state.cwd);
+    listStatus.textContent =
+      entries.length === 1
+        ? `Deleted ${entries[0].name}`
+        : `Deleted ${describeCount(entries.length, "item")}`;
+  } catch (error) {
+    listStatus.textContent = error.message;
+    updateActionState();
+  }
+}
+
 pathForm?.addEventListener("submit", (event) => {
   event.preventDefault();
   loadDirectory(pathInput?.value.trim() || "/");
@@ -2143,6 +2553,8 @@ previewActionMenu.addEventListener("keydown", (event) => {
 });
 
 document.addEventListener("click", closeActionMenu);
+document.addEventListener("pointerup", finishRowSelectionDrag);
+document.addEventListener("pointercancel", finishRowSelectionDrag);
 
 window.addEventListener("resize", () => {
   closeActionMenu();
@@ -2240,33 +2652,20 @@ saveButton.addEventListener("click", async () => {
   }
 });
 
-deleteButton.addEventListener("click", async () => {
-  if (!canDeleteSelected()) return;
-  const name = state.selectedEntry.name;
-  const label = deleteTargetLabel(state.selectedEntry);
-  const confirmation = window.prompt(`Type "${DELETE_CONFIRMATION}" to delete this ${label}: ${name}.`);
-  if (confirmation === null) return;
-  const normalizedConfirmation = confirmation.trim().toLowerCase();
-  if (normalizedConfirmation !== DELETE_CONFIRMATION) {
-    listStatus.textContent = `Delete cancelled: type ${DELETE_CONFIRMATION} to confirm`;
+deleteButton.addEventListener("click", deleteSelectedEntries);
+
+document.addEventListener("keydown", (event) => {
+  if (
+    event.key === "Delete" &&
+    !event.repeat &&
+    !shouldIgnoreGlobalKeydown(event) &&
+    canDeleteSelected()
+  ) {
+    event.preventDefault();
+    deleteSelectedEntries();
     return;
   }
 
-  deleteButton.disabled = true;
-  try {
-    const result = await postJson("/api/delete", {
-      path: state.selectedEntry.path,
-      confirmDelete: normalizedConfirmation,
-    });
-    await loadDirectory(result.parent || state.cwd);
-    listStatus.textContent = `Deleted ${name}`;
-  } catch (error) {
-    listStatus.textContent = error.message;
-    updateActionState();
-  }
-});
-
-document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
   if (isActionMenuOpen()) {
     closeActionMenu();

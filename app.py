@@ -10,6 +10,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import zipfile
 from datetime import datetime, timezone
 from email import policy
 from email.parser import BytesHeaderParser
@@ -30,6 +31,7 @@ FORM_FIELD_LIMIT = 64 * 1024
 MULTIPART_HEADER_LIMIT = 64 * 1024
 DELETE_CONFIRMATION = "yes"
 MARKDOWN_MIME = "text/markdown"
+ZIP_MIME = "application/zip"
 
 for extension in (".md", ".markdown", ".mdown", ".mkd", ".mkdn"):
     mimetypes.add_type(MARKDOWN_MIME, extension)
@@ -283,6 +285,47 @@ def move_path(source, destination):
         if exc.errno != errno.EXDEV:
             raise
         shutil.move(source, destination)
+
+
+def zip_datetime(timestamp):
+    try:
+        value = datetime.fromtimestamp(timestamp)
+    except (OSError, OverflowError, ValueError):
+        return (1980, 1, 1, 0, 0, 0)
+
+    if value.year < 1980:
+        return (1980, 1, 1, 0, 0, 0)
+    if value.year > 2107:
+        return (2107, 12, 31, 23, 59, 58)
+    return value.timetuple()[:6]
+
+
+def zip_arcname(root_name, relative_path="", is_dir=False):
+    parts = []
+    if relative_path and relative_path != ".":
+        parts = [part for part in relative_path.split(os.sep) if part]
+    arcname = posixpath.join(root_name, *parts) if parts else root_name
+    if is_dir and not arcname.endswith("/"):
+        arcname += "/"
+    return arcname
+
+
+def zip_info_for_entry(arcname, lstat_result, compress_type=zipfile.ZIP_STORED):
+    info = zipfile.ZipInfo(arcname, zip_datetime(lstat_result.st_mtime))
+    info.create_system = 3
+    info.compress_type = compress_type
+    info.external_attr = (lstat_result.st_mode & 0xFFFF) << 16
+    if stat.S_ISDIR(lstat_result.st_mode):
+        info.external_attr |= 0x10
+    return info
+
+
+def zip_text_info(arcname):
+    info = zipfile.ZipInfo(arcname, datetime.now().timetuple()[:6])
+    info.create_system = 3
+    info.compress_type = zipfile.ZIP_DEFLATED
+    info.external_attr = (stat.S_IFREG | 0o644) << 16
+    return info
 
 
 def response_entry(path):
@@ -644,14 +687,19 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
         if body is None:
             return
 
-        target = normalize_path(body.get("path", ""))
+        raw_paths = body.get("paths")
+        if raw_paths is None:
+            raw_paths = [body.get("path", "")]
+        elif not isinstance(raw_paths, list):
+            safe_error(self, HTTPStatus.BAD_REQUEST, "Paths must be an array")
+            return
+
         confirm_delete = body.get("confirmDelete")
-        basename = os.path.basename(target)
 
         if isinstance(confirm_delete, str):
             confirm_delete = confirm_delete.strip().lower()
 
-        if not basename or confirm_delete != DELETE_CONFIRMATION:
+        if confirm_delete != DELETE_CONFIRMATION:
             safe_error(
                 self,
                 HTTPStatus.BAD_REQUEST,
@@ -659,39 +707,54 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
             )
             return
 
-        try:
-            file_lstat = os.lstat(target)
-        except OSError as exc:
-            safe_error(self, HTTPStatus.NOT_FOUND, str(exc))
+        targets = []
+        seen = set()
+        for raw_path in raw_paths:
+            if not isinstance(raw_path, str):
+                safe_error(self, HTTPStatus.BAD_REQUEST, "Each path must be a string")
+                return
+            target = normalize_path(raw_path)
+            basename = os.path.basename(target.rstrip(os.sep))
+            if not basename:
+                safe_error(self, HTTPStatus.BAD_REQUEST, "Root directory cannot be deleted")
+                return
+            if target in seen:
+                continue
+            seen.add(target)
+            targets.append(target)
+
+        if not targets:
+            safe_error(self, HTTPStatus.BAD_REQUEST, "At least one path is required")
             return
 
-        is_regular = stat.S_ISREG(file_lstat.st_mode)
-        is_directory = stat.S_ISDIR(file_lstat.st_mode)
-        is_symlink = stat.S_ISLNK(file_lstat.st_mode)
-
-        if not (is_regular or is_directory or is_symlink):
-            safe_error(
-                self,
-                HTTPStatus.BAD_REQUEST,
-                "Only regular files, directories, and symlinks can be deleted",
-            )
-            return
+        deletions = []
+        parents = set()
+        for target in targets:
+            entry_info = require_movable_entry(self, target, "deleted")
+            if entry_info is None:
+                return
+            _, entry_lstat = entry_info
+            deletions.append((target, entry_lstat))
+            parents.add(os.path.dirname(target.rstrip("/")) or "/")
 
         try:
-            if is_directory:
-                shutil.rmtree(target)
-            else:
-                os.unlink(target)
+            for target, entry_lstat in deletions:
+                if stat.S_ISDIR(entry_lstat.st_mode):
+                    shutil.rmtree(target)
+                else:
+                    os.unlink(target)
         except OSError as exc:
             safe_error(self, HTTPStatus.FORBIDDEN, str(exc))
             return
 
+        parent = next(iter(parents)) if len(parents) == 1 else None
         safe_json(
             self,
             {
                 "ok": True,
-                "path": target,
-                "parent": os.path.dirname(target.rstrip("/")) or "/",
+                "deleted": len(deletions),
+                "paths": targets,
+                "parent": parent,
             },
         )
 
@@ -1094,6 +1157,13 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
             safe_error(self, HTTPStatus.NOT_FOUND, str(exc))
             return
 
+        if stat.S_ISDIR(file_stat.st_mode):
+            if inline:
+                safe_error(self, HTTPStatus.BAD_REQUEST, "Path is not a regular file")
+                return
+            self.api_directory_download(target, file_stat)
+            return
+
         if not stat.S_ISREG(file_stat.st_mode):
             safe_error(self, HTTPStatus.BAD_REQUEST, "Path is not a regular file")
             return
@@ -1156,6 +1226,107 @@ class FileBrowserHandler(BaseHTTPRequestHandler):
             return
         except OSError:
             return
+
+    def api_directory_download(self, target, directory_stat):
+        basename = os.path.basename(target.rstrip(os.sep)) or "root"
+        filename = f"{basename}.zip"
+        quoted_name = quote(filename)
+        encoded_disposition = (
+            f"attachment; filename=\"{self.safe_header_filename(filename)}\"; "
+            f"filename*=UTF-8''{quoted_name}"
+        )
+
+        try:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", ZIP_MIME)
+            self.send_header("Content-Disposition", encoded_disposition)
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+
+            if self.command == "HEAD":
+                return
+
+            with zipfile.ZipFile(
+                self.wfile,
+                mode="w",
+                compression=zipfile.ZIP_DEFLATED,
+                allowZip64=True,
+            ) as archive:
+                self.write_directory_archive(archive, target, basename, directory_stat)
+        except BrokenPipeError:
+            return
+        except OSError:
+            return
+
+    def write_directory_archive(self, archive, root, root_name, directory_stat):
+        root_info = zip_info_for_entry(zip_arcname(root_name, is_dir=True), directory_stat)
+        archive.writestr(root_info, b"")
+
+        errors = []
+        self.write_archive_directory_contents(archive, root, "", root_name, errors)
+        if errors:
+            error_text = "Some entries could not be included:\n\n" + "\n".join(errors) + "\n"
+            archive.writestr(
+                zip_text_info(zip_arcname(root_name, "DOWNLOAD_ERRORS.txt")),
+                error_text.encode("utf-8", "replace"),
+            )
+
+    def write_archive_directory_contents(self, archive, directory, relative_dir, root_name, errors):
+        try:
+            with os.scandir(directory) as iterator:
+                entries = sorted(iterator, key=lambda entry: entry.name.lower())
+        except OSError as exc:
+            self.record_archive_error(errors, root_name, relative_dir, exc)
+            return
+
+        for entry in entries:
+            relative_path = os.path.join(relative_dir, entry.name) if relative_dir else entry.name
+            try:
+                entry_lstat = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                self.record_archive_error(errors, root_name, relative_path, exc)
+                continue
+
+            mode = entry_lstat.st_mode
+            if stat.S_ISDIR(mode):
+                arcname = zip_arcname(root_name, relative_path, is_dir=True)
+                archive.writestr(zip_info_for_entry(arcname, entry_lstat), b"")
+                self.write_archive_directory_contents(
+                    archive,
+                    entry.path,
+                    relative_path,
+                    root_name,
+                    errors,
+                )
+            elif stat.S_ISREG(mode):
+                self.write_archive_file(archive, entry.path, root_name, relative_path, entry_lstat, errors)
+            elif stat.S_ISLNK(mode):
+                self.write_archive_symlink(archive, entry.path, root_name, relative_path, entry_lstat, errors)
+            else:
+                errors.append(f"{zip_arcname(root_name, relative_path)}: skipped special file")
+
+    def write_archive_file(self, archive, path, root_name, relative_path, entry_lstat, errors):
+        arcname = zip_arcname(root_name, relative_path)
+        info = zip_info_for_entry(arcname, entry_lstat, zipfile.ZIP_DEFLATED)
+        try:
+            with open(path, "rb") as source, archive.open(info, "w") as destination:
+                shutil.copyfileobj(source, destination, COPY_CHUNK)
+        except OSError as exc:
+            self.record_archive_error(errors, root_name, relative_path, exc)
+
+    def write_archive_symlink(self, archive, path, root_name, relative_path, entry_lstat, errors):
+        arcname = zip_arcname(root_name, relative_path)
+        info = zip_info_for_entry(arcname, entry_lstat)
+        try:
+            link_target = os.readlink(path).encode("utf-8", "surrogateescape")
+        except OSError as exc:
+            self.record_archive_error(errors, root_name, relative_path, exc)
+            return
+        archive.writestr(info, link_target)
+
+    @staticmethod
+    def record_archive_error(errors, root_name, relative_path, exc):
+        errors.append(f"{zip_arcname(root_name, relative_path)}: {exc}")
 
     def read_json_body(self):
         content_type = self.headers.get("Content-Type", "")

@@ -360,6 +360,11 @@ body.is-resizing-panes * {
   user-select: none;
 }
 
+body.is-selecting-rows,
+body.is-selecting-rows * {
+  user-select: none;
+}
+
 .pane-toolbar {
   min-height: 56px;
   display: grid;

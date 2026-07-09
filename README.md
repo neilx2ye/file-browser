@@ -15,7 +15,8 @@ folders in the current directory, plus rename or move files and folders.
 - View disk usage for the current filesystem
 - Preview text, Markdown, image, audio, video, and PDF files
 - Open previews in draggable floating windows for side-by-side viewing
-- Download or open raw files
+- Download files, or download a whole folder as a ZIP archive
+- Open raw files
 - Upload one or more files, or a whole folder, into the current directory with
   progress feedback
 - Create folders
